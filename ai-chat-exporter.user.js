@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.1.0
-// @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON.
+// @version      3.1.1
+// @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Fork fixes user turn display issues.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
 // @license      MIT License
@@ -24,7 +24,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.1.0";
+  const EXPORTER_VERSION = "3.1.1";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -962,6 +962,22 @@
 
         if (!messageContentElem) continue;
 
+        const queryLines =
+          author === "user"
+            ? messageContentElem.querySelectorAll(".query-text-line")
+            : [];
+        const contentText = queryLines.length
+          ? Array.from(queryLines, (line) => {
+              const copy = line.cloneNode(true);
+              copy.querySelectorAll("br").forEach((br) => {
+                br.replaceWith(doc.createTextNode("\n"));
+              });
+              return copy.textContent.trim();
+            })
+              .join("\n")
+              .trim()
+          : messageContentElem.innerText.replace(/^you said\s+/i, "").trim();
+
         // Assign a unique ID to each message. This is crucial for selection.
         const messageId = `${author}-${chatIndex}-${Date.now()}-${Math.random()
           .toString(36)
@@ -971,9 +987,7 @@
           id: messageId, // Unique ID
           author: author,
           contentHtml: messageContentElem, // Store the direct DOM Element
-          contentText: messageContentElem.innerText
-            .replace(/^you said\s+/i, "")
-            .trim(),
+          contentText: contentText,
           timestamp: new Date(),
           originalIndex: chatIndex, // Keep original index for outline
         });
@@ -2101,7 +2115,7 @@
       }
 
       // Check if chat data has changed significantly to warrant a re-render
-      // Compare message count and content of the last few messages as a heuristic
+      // Compare message count and content to avoid missing loaded Gemini turns.
       // This is to avoid regenerating the outline on every minor DOM change.
       const hasDataChanged =
         !ChatExporter._currentChatData || // No previous data
@@ -2109,6 +2123,13 @@
         freshChatData._raw_title !== ChatExporter._currentChatData._raw_title ||
         freshChatData.messages.length !==
           ChatExporter._currentChatData.messages.length ||
+        (CURRENT_PLATFORM === GEMINI &&
+          freshChatData.messages.some(
+            (message, index) =>
+              message.author === "user" &&
+              message.contentText !==
+                ChatExporter._currentChatData.messages[index].contentText
+          )) ||
         (freshChatData.messages.length > 0 &&
           ChatExporter._currentChatData.messages.length > 0 &&
           freshChatData.messages[freshChatData.messages.length - 1]
@@ -2122,6 +2143,27 @@
         outlineContainer.style.display =
           freshChatData && freshChatData.messages.length > 0 ? "flex" : "none";
         return; // No need to regenerate content
+      }
+
+      const previousSelections = new Map();
+      let previousSearch = "";
+      if (CURRENT_PLATFORM === GEMINI && ChatExporter._currentChatData) {
+        const checkedById = new Map(
+          Array.from(
+            outlineContainer.querySelectorAll(".outline-item-checkbox"),
+            (checkbox) => [checkbox.dataset.messageId, checkbox.checked]
+          )
+        );
+        ChatExporter._currentChatData.messages.forEach((message) => {
+          if (message.author === "user" && checkedById.has(message.id)) {
+            previousSelections.set(
+              message.contentHtml,
+              checkedById.get(message.id)
+            );
+          }
+        });
+        previousSearch =
+          outlineContainer.querySelector("#outline-search-input")?.value || "";
       }
 
       // Update stored chat data
@@ -2271,7 +2313,9 @@
 
           const checkbox = document.createElement("input");
           checkbox.type = "checkbox";
-          checkbox.checked = true; // Default to checked
+          checkbox.checked = previousSelections.has(msg.contentHtml)
+            ? previousSelections.get(msg.contentHtml)
+            : true;
           checkbox.className = "outline-item-checkbox"; // Add class for easy selection
           checkbox.dataset.messageId = msg.id; // Store message ID on checkbox
           Utils.applyStyles(checkbox, OUTLINE_CHECKBOX_PROPS);
@@ -2474,6 +2518,11 @@
         updateSelectedCountDisplay();
       };
       // --- End Search Bar Logic ---
+
+      if (CURRENT_PLATFORM === GEMINI && previousSelections.size > 0) {
+        searchInput.value = previousSearch;
+        searchInput.dispatchEvent(new Event("input"));
+      }
 
       // Ensure visibility based on collapse state
       if (UIManager._outlineIsCollapsed) {
