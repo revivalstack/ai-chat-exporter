@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.1.1
+// @version      3.1.2
 // @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Fork fixes user turn display issues.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -24,7 +24,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.1.1";
+  const EXPORTER_VERSION = "3.1.2";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -453,7 +453,10 @@
         .map((n) => process(n))
         .join("");
       // Clean up excessive newlines (more than two)
-      return output.trim().replace(/\n{3,}/g, "\n\n");
+      return output
+        .trim()
+        .replace(/^[ \t]+(?=\n)/gm, "")
+        .replace(/\n{3,}/g, "\n\n");
     }
   }
   // --- Inlined Turndown.js - END ---
@@ -1225,8 +1228,8 @@
      * This function setups the rules for turndownServiceInstance
      * @param {TurndownService} turndownServiceInstance - Configured TurndownService.
      */
-    setupTurndownRules(turndownServiceInstance) {
-      if (CURRENT_PLATFORM === CHATGPT) {
+    setupTurndownRules(turndownServiceInstance, platformOverride = CURRENT_PLATFORM) {
+      if (platformOverride === CHATGPT) {
         turndownServiceInstance.addRule("chatgptRemoveReactions", {
           filter: (node) =>
             node.nodeName === "DIV" &&
@@ -1245,7 +1248,7 @@
         });
       }
 
-      if (CURRENT_PLATFORM === COPILOT) {
+      if (platformOverride === COPILOT) {
         turndownServiceInstance.addRule("copilotRemoveReactions", {
           filter: (node) =>
             node.matches('[data-testid="message-item-reactions"]'),
@@ -1321,54 +1324,79 @@
         },
       });
 
-      // Custom rule for list items to ensure proper nesting and markers
+      // Custom rule for list items to ensure proper nesting and markers across UL and OL
       turndownServiceInstance.addRule("customLi", {
         filter: "li",
         replacement: function (content, node) {
-          let processedContent = content.trim();
-
-          // Heuristic: If content contains multiple lines and the second line
-          // looks like a list item, ensure a double newline for nested lists.
-          if (processedContent.length > 0) {
-            const lines = processedContent.split("\n");
-            if (lines.length > 1 && /^\s*[-*+]|^[0-9]+\./.test(lines[1])) {
-              processedContent = lines.join("\n\n").trim();
+          let liAncestorCount = 0;
+          let parent = node.parentNode;
+          while (parent) {
+            if (parent.nodeName === "LI") {
+              liAncestorCount++;
             }
+            parent = parent.parentNode;
           }
+          const indent = "    ".repeat(liAncestorCount);
 
-          let listItemMarkdown;
-          if (node.parentNode.nodeName === "UL") {
-            let indent = "";
-            let liAncestorCount = 0;
-            let parent = node.parentNode;
-
-            // Calculate indentation for nested unordered lists
-            while (parent) {
-              if (parent.nodeName === "LI") {
-                liAncestorCount++;
-              }
-              parent = parent.parentNode;
-            }
-            for (let i = 0; i < liAncestorCount; i++) {
-              indent += "    "; // 4 spaces per nesting level
-            }
-            listItemMarkdown = `${indent}${turndownServiceInstance.options.bulletListMarker} ${processedContent}`;
-          } else if (node.parentNode.nodeName === "OL") {
-            // Get the correct index for ordered list items
+          let marker = `${turndownServiceInstance.options.bulletListMarker} `;
+          if (node.parentNode && node.parentNode.nodeName === "OL") {
+            const startAttr = parseInt(
+              node.parentNode.getAttribute("start") || "1",
+              10
+            );
+            const start = isNaN(startAttr) ? 1 : startAttr;
             const siblings = Array.from(node.parentNode.children).filter(
               (child) => child.nodeName === "LI"
             );
             const index = siblings.indexOf(node);
-            listItemMarkdown = `${index + 1}. ${processedContent}`;
-          } else {
-            listItemMarkdown = processedContent; // Fallback
+            marker = `${start + (index >= 0 ? index : 0)}. `;
+          } else if (!node.parentNode || node.parentNode.nodeName !== "UL") {
+            return content.trim() ? content.trim() + "\n" : "";
           }
-          // Always add a newline after each list item for separation
-          return listItemMarkdown + "\n";
+
+          const rawLines = content.replace(/^\n+|\s+$/g, "").split("\n");
+          if (rawLines.length === 0 || (rawLines.length === 1 && !rawLines[0].trim())) {
+            return "";
+          }
+
+          const firstLine = rawLines[0].trim();
+          const nestedListLines = rawLines
+            .slice(1)
+            .filter((line) => /^\s{4,}(?:[-*+]|\d+\.)\s/.test(line));
+          const nestedListIndent = nestedListLines.length
+            ? Math.min(...nestedListLines.map((line) => line.match(/^\s*/)[0].length))
+            : 0;
+          const formattedRest = [];
+          for (let i = 1; i < rawLines.length; i++) {
+            const line = rawLines[i];
+            if (!line.trim()) {
+              // Keep blank line only before non-list continuation blocks (e.g. fenced code)
+              const nextNonEmpty = rawLines.slice(i + 1).find((l) => l.trim());
+              if (nextNonEmpty && !/^\s*(?:[-*+]|\d+\.)\s/.test(nextNonEmpty)) {
+                formattedRest.push("");
+              }
+              continue;
+            }
+            if (/^\s{4,}(?:[-*+]|\d+\.)\s/.test(line)) {
+              const leadingSpaces = line.match(/^\s*/)[0].length;
+              formattedRest.push(
+                `${indent}    ${" ".repeat(leadingSpaces - nestedListIndent)}${line.trimStart()}`
+              );
+            } else {
+              // Continuation line belonging to this LI
+              formattedRest.push(`${indent}    ${line.trimStart()}`);
+            }
+          }
+
+          const body =
+            formattedRest.length > 0
+              ? `${firstLine}\n${formattedRest.join("\n")}`
+              : firstLine;
+          return `${indent}${marker}${body}\n`;
         }.bind(turndownServiceInstance),
       });
 
-      if (CURRENT_PLATFORM === CLAUDE) {
+      if (platformOverride === CLAUDE) {
         // This single rule handles the entire Claude code block structure.
         turndownServiceInstance.addRule("claudeCodeBlock", {
           filter: function (node, options) {
@@ -1403,7 +1431,7 @@
         });
       }
 
-      if (CURRENT_PLATFORM === GROK) {
+      if (platformOverride === GROK) {
         // Fix for single-line preview (Preserve pre-wrap newlines)
         turndownServiceInstance.addRule("grokPreserveNewlines", {
           filter: (node) => {
@@ -1468,10 +1496,7 @@
           if (node.parentNode.nodeName === "PRE") return content;
 
           // Prevent wrapping in single backticks if the code is inside a Grok code block
-          if (
-            typeof CURRENT_PLATFORM !== "undefined" &&
-            CURRENT_PLATFORM === GROK
-          ) {
+          if (platformOverride === GROK) {
             if (node.closest && node.closest('[data-testid="code-block"]')) {
               return content;
             }
@@ -1489,10 +1514,7 @@
           let codeText = "";
 
           // 1. GEMINI STRICT ISOLATION
-          if (
-            typeof CURRENT_PLATFORM !== "undefined" &&
-            CURRENT_PLATFORM === GEMINI
-          ) {
+          if (platformOverride === GEMINI) {
             const geminiCodeBlockParent = node.closest(".code-block");
             if (geminiCodeBlockParent) {
               const geminiLanguageSpan = geminiCodeBlockParent.querySelector(
@@ -1505,10 +1527,7 @@
           }
 
           // 2. CHATGPT STRICT ISOLATION (Optimized for CodeMirror 6)
-          if (
-            typeof CURRENT_PLATFORM !== "undefined" &&
-            CURRENT_PLATFORM === CHATGPT
-          ) {
+          if (platformOverride === CHATGPT) {
             const chatgptLanguageDiv = node.querySelector(
               ".text-token-text-primary, .flex.items-center.text-token-text-secondary, .text-xs.font-sans"
             );
@@ -1656,7 +1675,7 @@
             }
           }
 
-          return markdownTable.trim();
+          return `\n\n${markdownTable.trim()}\n\n`;
         },
       });
 
@@ -1684,7 +1703,7 @@
       });
 
       // ChatGPT-specific rules for handling unique elements/classes
-      if (CURRENT_PLATFORM === CHATGPT) {
+      if (platformOverride === CHATGPT) {
         turndownServiceInstance.addRule("popup-div", {
           filter: (node) =>
             node.nodeName === "DIV" &&
@@ -1714,7 +1733,7 @@
       }
 
       // Gemini specific rule to remove language labels from being processed as content
-      if (CURRENT_PLATFORM === GEMINI) {
+      if (platformOverride === GEMINI) {
         turndownServiceInstance.addRule("geminiCodeLanguageLabel", {
           filter: (node) =>
             node.nodeName === "SPAN" &&
@@ -3022,6 +3041,14 @@
     },
   };
 
-  // --- Script Initialization ---
-  UIManager.init();
+  if (typeof globalThis !== "undefined" && globalThis.__AI_CHAT_EXPORTER_TEST__) {
+    globalThis.__AI_CHAT_EXPORTER_EXPORTS__ = {
+      TurndownService,
+      ChatExporter,
+      Utils,
+    };
+  } else {
+    // --- Script Initialization ---
+    UIManager.init();
+  }
 })();

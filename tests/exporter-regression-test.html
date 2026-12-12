@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>AI Chat Exporter Regression Tests</title>
+</head>
+<body>
+  <pre id="results">Running...</pre>
+  <script>
+    window.__AI_CHAT_EXPORTER_TEST__ = true;
+    window.GM_getValue = (_k, defVal) => defVal;
+    window.GM_setValue = () => {};
+    window.GM_registerMenuCommand = () => {};
+  </script>
+  <script src="../ai-chat-exporter.user.js"></script>
+  <script>
+    (function runTests() {
+      const log = [];
+      let failures = 0;
+
+      function assertEqual(name, actual, expected) {
+        if (actual === expected) {
+          log.push(`PASS: ${name}`);
+        } else {
+          failures++;
+          log.push(
+            `FAIL: ${name}\n  Expected:\n${JSON.stringify(expected)}\n  Actual:\n${JSON.stringify(actual)}`
+          );
+        }
+      }
+
+      const api = window.__AI_CHAT_EXPORTER_EXPORTS__;
+      if (!api) {
+        document.getElementById("results").textContent =
+          "FAIL: __AI_CHAT_EXPORTER_EXPORTS__ not exposed";
+        document.body.dataset.status = "fail";
+        return;
+      }
+
+      const td = new api.TurndownService();
+      api.ChatExporter.setupTurndownRules(td, "gemini");
+
+      // Test 1: <ol> nested inside <ul><li>
+      const nestedOlHtml = `
+        <ul>
+          <li>
+            <p><strong>For built-in assets:</strong> Teams typically either:</p>
+            <ol>
+              <li>Add a custom date field for <strong>Replacement Date</strong>.</li>
+              <li><strong>Approximate with existing fields first</strong> if needed.</li>
+            </ol>
+          </li>
+        </ul>`;
+      assertEqual(
+        "Nested <ol> inside <ul> indents 4 spaces per level",
+        td.turndown(nestedOlHtml),
+        "- **For built-in assets:** Teams typically either:\n    1. Add a custom date field for **Replacement Date**.\n    2. **Approximate with existing fields first** if needed."
+      );
+
+      // Test 2: <ul> nested inside <ol><li>
+      const nestedUlInOlHtml = `
+        <ol>
+          <li>
+            <p><strong>Use Warranty Duration:</strong></p>
+            <ul>
+              <li>Set Warranty start date to autofill.</li>
+              <li>Set Warranty duration to <code>48</code> months.</li>
+            </ul>
+          </li>
+        </ol>`;
+      assertEqual(
+        "Nested <ul> inside <ol> indents 4 spaces without spurious blank lines",
+        td.turndown(nestedUlInOlHtml),
+        "1. **Use Warranty Duration:**\n    - Set Warranty start date to autofill.\n    - Set Warranty duration to `48` months."
+      );
+
+      // Test 3: Table followed immediately by trailing text/div separates with blank line
+      const tableHtml = `
+        <table>
+          <thead><tr><th>Feature</th><th>Supported</th></tr></thead>
+          <tbody><tr><td>HTML</td><td>Partial</td></tr></tbody>
+        </table>
+        <p>Next paragraph.</p>`;
+      assertEqual(
+        "Table separates cleanly from following block",
+        td.turndown(tableHtml),
+        "| Feature | Supported |\n|---|---|\n| HTML | Partial |\n\nNext paragraph."
+      );
+
+      const summary = `${ log.length - failures }/${ log.length } passed\n\n` + log.join("\n");
+      document.getElementById("results").textContent = summary;
+      document.body.dataset.status = failures === 0 ? "pass" : "fail";
+    })();
+  </script>
+</body>
+</html>
