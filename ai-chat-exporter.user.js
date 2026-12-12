@@ -990,6 +990,7 @@
           id: messageId, // Unique ID
           author: author,
           contentHtml: messageContentElem, // Store the direct DOM Element
+          responseElem: author === "ai" ? item : null,
           contentText: contentText,
           timestamp: new Date(),
           originalIndex: chatIndex, // Keep original index for outline
@@ -1034,6 +1035,211 @@
         exporterVersion: EXPORTER_VERSION,
         threadUrl: Utils.getCleanUrl(),
       };
+    },
+
+    /**
+     * Expands collapsed Gemini source drawers before export.
+     * Call from background UI updates, never from initiateExport(), so the
+     * download remains synchronous for Safari's user-gesture requirements.
+     * @param {ParentNode} root - Document or container element.
+     */
+    expandGeminiSourcesInBackground(root = document) {
+      if (!root || !root.querySelectorAll) return;
+      const responses = Array.from(root.querySelectorAll("model-response"));
+      if (root.matches && root.matches("model-response")) {
+        responses.unshift(root);
+      }
+      responses.forEach((response) => {
+        if (response.dataset.aiExporterSourcesChecked === "true") return;
+        if (response.querySelector("sources-list a[href]")) {
+          response.dataset.aiExporterSourcesChecked = "true";
+          return;
+        }
+
+        const toggle = response.querySelector(
+          '.response-footer button[aria-expanded="false"], ' +
+            'sources-list button[aria-expanded="false"], ' +
+            'button[aria-label*="Sources" i][aria-expanded="false"], ' +
+            'button[aria-controls*="sources" i][aria-expanded="false"]'
+        );
+        if (!toggle) return;
+
+        response.dataset.aiExporterSourcesChecked = "true";
+        try {
+          toggle.click();
+        } catch (error) {
+          console.error("Could not expand Gemini source drawer:", error);
+        }
+      });
+    },
+
+    /**
+     * Clones and sanitizes a Gemini AI response for Markdown conversion.
+     * @param {object} msg - Standardized message from extractGeminiChatData.
+     * @returns {HTMLElement} Detached content clone.
+     */
+    prepareGeminiContentClone(msg) {
+      const sourceContent = msg && msg.contentHtml;
+      if (!sourceContent || !sourceContent.cloneNode) {
+        throw new TypeError("Gemini message content must be an HTMLElement");
+      }
+
+      const ownerDoc = sourceContent.ownerDocument || document;
+      const clone = sourceContent.cloneNode(true);
+      const sources = [];
+      const seenUrls = new Set();
+      const addSource = (rawHref, rawTitle) => {
+        if (!rawHref || typeof rawHref !== "string") return;
+        let url;
+        try {
+          url = new URL(rawHref.trim(), "https://gemini.google.com");
+        } catch (_) {
+          return;
+        }
+        if (
+          !["http:", "https:"].includes(url.protocol) ||
+          url.hostname === "gemini.google.com" ||
+          (url.hostname === "www.google.com" &&
+            url.pathname.startsWith("/search")) ||
+          seenUrls.has(url.href)
+        ) {
+          return;
+        }
+        seenUrls.add(url.href);
+        const title = (rawTitle || "")
+          .replace(/\s*\+\s*\d+$/, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        sources.push({
+          href: url.href,
+          title: title || url.hostname.replace(/^www\./, ""),
+        });
+      };
+
+      [msg.responseElem, clone].filter(Boolean).forEach((root) => {
+        root
+          .querySelectorAll(
+            "sources-list a[href], .sources-list a[href], .response-footer a[href], " +
+              "sources-carousel-inline a[href], source-footnote a[href], citation-chip a[href]"
+          )
+          .forEach((anchor) => {
+            addSource(anchor.getAttribute("href"), anchor.textContent);
+          });
+        root.querySelectorAll("[data-source-url]").forEach((element) => {
+          addSource(
+            element.getAttribute("data-source-url"),
+            element.textContent
+          );
+        });
+      });
+
+      clone
+        .querySelectorAll(
+          ".math-block, .math-inline, .katex-display, .katex, mjx-container, [data-math], [data-latex]"
+        )
+        .forEach((mathElement) => {
+          if (!clone.contains(mathElement)) return;
+          const tex =
+            mathElement.getAttribute("data-math") ||
+            mathElement.getAttribute("data-latex") ||
+            mathElement.getAttribute("data-tex") ||
+            mathElement.querySelector(
+              'annotation[encoding="application/x-tex"], annotation[encoding="application/x-latex"]'
+            )?.textContent;
+          if (!tex || !tex.trim()) return;
+
+          const className =
+            typeof mathElement.className === "string"
+              ? mathElement.className
+              : "";
+          const display =
+            className.includes("math-block") ||
+            className.includes("math-display") ||
+            className.includes("katex-display") ||
+            mathElement.getAttribute("display") === "true";
+          const formatted = display
+            ? `\n\n$$\n${tex.trim()}\n$$\n\n`
+            : `$${tex.trim()}$`;
+          mathElement.replaceWith(ownerDoc.createTextNode(formatted));
+        });
+
+      clone
+        .querySelectorAll(
+          "sources-carousel-inline, source-footnote, citation-chip, [class*='citation-chip'], sup[data-turn-source-index]"
+        )
+        .forEach((chip) => {
+          if (!clone.contains(chip)) return;
+          const anchor = chip.querySelector("a[href]");
+          const href = anchor && anchor.getAttribute("href");
+          if (!href || !/^https?:\/\//i.test(href)) {
+            chip.remove();
+            return;
+          }
+
+          addSource(href, anchor.textContent || chip.textContent);
+          const cleanAnchor = ownerDoc.createElement("a");
+          cleanAnchor.setAttribute("href", href);
+          cleanAnchor.textContent =
+            (anchor.textContent || chip.textContent || "")
+              .replace(/\s*\+\s*\d+$/, "")
+              .replace(/\s+/g, " ")
+              .trim() || "source";
+          const wrapper = ownerDoc.createElement("span");
+          wrapper.appendChild(ownerDoc.createTextNode(" ("));
+          wrapper.appendChild(cleanAnchor);
+          wrapper.appendChild(ownerDoc.createTextNode(")"));
+          chip.replaceWith(wrapper);
+        });
+
+      clone.querySelectorAll(".step-card").forEach((stepCard) => {
+        const semanticText = stepCard.querySelector(".cdk-visually-hidden");
+        if (!semanticText || !semanticText.textContent.trim()) return;
+        Array.from(stepCard.children)
+          .filter((child) => child.getAttribute("aria-hidden") === "true")
+          .forEach((badge) => badge.remove());
+        semanticText.classList.remove("cdk-visually-hidden");
+      });
+
+      clone
+        .querySelectorAll(
+          ".screen-reader-user-query-label, .table-footer, export-to-sheets-button, " +
+            ".follow-up-container, .suggestion-chips, .suggestion-chips-container, " +
+            ".conversation-starter, model-thoughts, .thoughts-container, " +
+            ".thoughts-wrapper, thinking-overlay, message-actions, thumb-up-button, " +
+            "thumb-down-button, copy-button, regenerate-button, " +
+            "sensitive-memories-banner, sources-list, .sources-list, " +
+            "mat-icon, gem-icon, gem-icon-button"
+        )
+        .forEach((element) => element.remove());
+
+      clone.querySelectorAll("button").forEach((button) => {
+        if (
+          button.matches(
+            '[aria-label*="Copy" i], [aria-label*="Like" i], ' +
+              '[aria-label*="Dislike" i], [aria-label*="Regenerate" i]'
+          )
+        ) {
+          button.remove();
+        }
+      });
+
+      if (sources.length > 0) {
+        const heading = ownerDoc.createElement("h4");
+        heading.textContent = "Sources";
+        const orderedList = ownerDoc.createElement("ol");
+        sources.forEach((source) => {
+          const item = ownerDoc.createElement("li");
+          const anchor = ownerDoc.createElement("a");
+          anchor.setAttribute("href", source.href);
+          anchor.textContent = source.title;
+          item.appendChild(anchor);
+          orderedList.appendChild(item);
+        });
+        clone.appendChild(heading);
+        clone.appendChild(orderedList);
+      }
+
+      return clone;
     },
 
     /**
@@ -1132,7 +1338,11 @@
         } else {
           let markdownContent;
           try {
-            markdownContent = turndownServiceInstance.turndown(msg.contentHtml);
+            const targetHtml =
+              chatData.author === GEMINI && msg.contentHtml
+                ? ChatExporter.prepareGeminiContentClone(msg)
+                : msg.contentHtml;
+            markdownContent = turndownServiceInstance.turndown(targetHtml);
           } catch (e) {
             console.error(
               `Error converting AI message ${msg.id} to Markdown:`,
@@ -1185,7 +1395,11 @@
         } else {
           let markdownContent;
           try {
-            markdownContent = turndownServiceInstance.turndown(msg.contentHtml);
+            const targetHtml =
+              chatData.author === GEMINI && msg.contentHtml
+                ? ChatExporter.prepareGeminiContentClone(msg)
+                : msg.contentHtml;
+            markdownContent = turndownServiceInstance.turndown(targetHtml);
           } catch (e) {
             console.error(
               `Error converting AI message ${msg.id} to Markdown:`,
@@ -2105,6 +2319,10 @@
      * This function should be called whenever the chat data changes.
      */
     generateOutlineContent() {
+      if (CURRENT_PLATFORM === GEMINI) {
+        ChatExporter.expandGeminiSourcesInBackground(document);
+      }
+
       const outlineContainer = document.querySelector(
         `#${OUTLINE_CONTAINER_ID}`
       );
@@ -2809,6 +3027,7 @@
       }
 
       // console.log("autoScrollToTop: Auto-scroll process complete. Final message count:", previousMessageCount);
+      ChatExporter.expandGeminiSourcesInBackground(document);
       UIManager.addOutlineControls();
     },
 

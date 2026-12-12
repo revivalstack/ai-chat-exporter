@@ -87,6 +87,155 @@
         "| Feature | Supported |\n|---|---|\n| HTML | Partial |\n\nNext paragraph."
       );
 
+      // Build a realistic Gemini <model-response> fixture covering citation chips,
+      // step-card duplication, table actions, KaTeX, follow-ups, and source links.
+      const geminiFixtureWrapper = document.createElement("div");
+      geminiFixtureWrapper.innerHTML = `
+        <user-query>
+          <div class="query-content">
+            <p class="query-text-line">How do lifecycle dates work?</p>
+          </div>
+        </user-query>
+        <model-response>
+          <div class="response-container">
+            <message-content class="model-response-text">
+              <div>
+                <p>Partially supported out of the box. <sources-carousel-inline><button aria-label="View source: GLPI">GLPI+ 1</button></sources-carousel-inline></p>
+                <div class="step-card">
+                  <span aria-hidden="true"><span>1</span><span>Open Entity Config</span><span>Administration</span></span>
+                  <span class="cdk-visually-hidden"><strong>1. Open Entity Config:</strong> Administration.</span>
+                </div>
+                <table>
+                  <thead><tr><th>Col</th><th>Val</th></tr></thead>
+                  <tbody><tr><td>A</td><td>B</td></tr></tbody>
+                </table>
+                <div class="table-footer"><button>Export to Sheets</button></div>
+                <p>Formula: <span class="katex"><span class="katex-mathml"><math><semantics><annotation encoding="application/x-tex">E = mc^2</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><img src="data:image/svg+xml;utf8,abc" /></span></span></p>
+                <p>Answer detail: <span aria-hidden="true">This text is meaningful.</span></p>
+                <div class="follow-up-container"><p>Want help mapping a rule?</p><button>Yes</button></div>
+              </div>
+            </message-content>
+            <div class="response-footer">
+              <sources-list class="sources-list">
+                <a href="https://help.glpi-project.org/documentation/modules/configuration/asset-definitions">Asset Definitions | GLPI 11</a>
+                <a href="https://help.glpi-project.org/documentation/modules/tabs/management">Management | GLPI 11</a>
+              </sources-list>
+            </div>
+          </div>
+        </model-response>`;
+
+      const extracted = api.ChatExporter.extractGeminiChatData(geminiFixtureWrapper);
+      const aiMsg = extracted.messages.find((message) => message.author === "ai");
+      const preparedClone = api.ChatExporter.prepareGeminiContentClone(aiMsg);
+      const renderedMd = td.turndown(preparedClone);
+      const geminiChatData = {
+        ...extracted,
+        author: "gemini",
+        messages: [aiMsg],
+      };
+      const markdownOutput = api.ChatExporter.formatToMarkdown(
+        geminiChatData,
+        td
+      ).output;
+      const jsonOutput = JSON.parse(
+        api.ChatExporter.formatToJSON(geminiChatData, td).output
+      );
+
+      assertEqual(
+        "Strips inline unlinked citation button noise ('GLPI+ 1')",
+        renderedMd.includes("GLPI+ 1"),
+        false
+      );
+      assertEqual(
+        "Extracts sibling source links into a Sources ordered list",
+        renderedMd.includes(
+          "#### Sources\n\n1. [Asset Definitions | GLPI 11](https://help.glpi-project.org/documentation/modules/configuration/asset-definitions)\n2. [Management | GLPI 11](https://help.glpi-project.org/documentation/modules/tabs/management)"
+        ),
+        true
+      );
+      assertEqual(
+        "Strips table footer and follow-up suggestions",
+        renderedMd.includes("Export to Sheets") ||
+          renderedMd.includes("Want help mapping"),
+        false
+      );
+      assertEqual(
+        "Deduplicates step-card badge and preserves semantic text",
+        renderedMd.includes("**1. Open Entity Config:** Administration.") &&
+          !renderedMd.includes("1Open Entity Config"),
+        true
+      );
+      assertEqual(
+        "Extracts KaTeX LaTeX source instead of SVG data",
+        renderedMd.includes("Formula: $E = mc^2$") &&
+          !renderedMd.includes("data:image/svg"),
+        true
+      );
+      assertEqual(
+        "Preserves meaningful answer text marked aria-hidden",
+        renderedMd.includes("This text is meaningful."),
+        true
+      );
+      assertEqual(
+        "Uses Gemini sanitizer for Markdown and JSON AI-message conversion",
+        markdownOutput.includes("#### Sources") &&
+          jsonOutput.messages[0].content.includes("#### Sources") &&
+          jsonOutput.messages[0].content.includes(
+            "This text is meaningful."
+          ),
+        true
+      );
+
+      const collapsedSourcesFixture = document.createElement("model-response");
+      collapsedSourcesFixture.innerHTML =
+        '<div class="response-footer"><button aria-label="Sources" aria-expanded="false"></button></div>';
+      let sourceToggleClicks = 0;
+      const sourceToggle =
+        collapsedSourcesFixture.querySelector("button");
+      sourceToggle.addEventListener("click", () => {
+        sourceToggleClicks++;
+        sourceToggle.setAttribute("aria-expanded", "true");
+        const sourceList = document.createElement("sources-list");
+        sourceList.innerHTML =
+          '<a href="https://example.com/source">Example</a>';
+        collapsedSourcesFixture
+          .querySelector(".response-footer")
+          .appendChild(sourceList);
+      });
+      api.ChatExporter.expandGeminiSourcesInBackground(
+        collapsedSourcesFixture
+      );
+      api.ChatExporter.expandGeminiSourcesInBackground(
+        collapsedSourcesFixture
+      );
+      assertEqual(
+        "Expands a collapsed Gemini source drawer once in the background",
+        sourceToggleClicks === 1 &&
+          collapsedSourcesFixture.querySelector(
+            'sources-list a[href="https://example.com/source"]'
+          ) !== null,
+        true
+      );
+
+      const clickFailureFixture = document.createElement("model-response");
+      clickFailureFixture.innerHTML =
+        '<div class="response-footer"><button aria-expanded="false"></button></div>';
+      clickFailureFixture.querySelector("button").click = () => {
+        throw new Error("synthetic click blocked");
+      };
+      const originalConsoleError = console.error;
+      let loggedClickFailure = false;
+      console.error = () => {
+        loggedClickFailure = true;
+      };
+      api.ChatExporter.expandGeminiSourcesInBackground(clickFailureFixture);
+      console.error = originalConsoleError;
+      assertEqual(
+        "Logs failures to click a collapsed source drawer",
+        loggedClickFailure,
+        true
+      );
+
       const summary = `${ log.length - failures }/${ log.length } passed\n\n` + log.join("\n");
       document.getElementById("results").textContent = summary;
       document.body.dataset.status = failures === 0 ? "pass" : "fail";
