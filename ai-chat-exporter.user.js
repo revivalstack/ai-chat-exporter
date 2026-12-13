@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.1.5
+// @version      3.1.6
 // @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Fork fixes user turn display issues.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -25,7 +25,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.1.5";
+  const EXPORTER_VERSION = "3.1.6";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -334,6 +334,12 @@
   const CHATGPT_USER_MESSAGE_INDICATOR = "you said";
   const CHATGPT_POPUP_DIV_CLASS = "popover";
   const CHATGPT_BUTTON_SPECIFIC_CLASS = "text-sm";
+  // ChatGPT redesign (late 2026): no more section[data-testid^=conversation-turn-].
+  // Each message has a hidden h4[data-conversation-role="user"|"assistant"];
+  // replies live in [data-response-body], questions in the user bubble.
+  const CHATGPT_ROLE_HEADER_SELECTOR = "h4[data-conversation-role]";
+  const CHATGPT_RESPONSE_BODY_SELECTOR = "[data-response-body]";
+  const CHATGPT_USER_BUBBLE_SELECTOR = "[data-user-message-bubble]";
 
   const GEMINI = "gemini";
   const GEMINI_HOSTNAMES = ["gemini.google.com"];
@@ -673,13 +679,76 @@
     _selectedMessageIds: new Set(), // Store IDs of selected messages for export
 
     /**
+     * Extracts chat data from the redesigned ChatGPT DOM, using the hidden
+     * role headings (h4[data-conversation-role]) in document order.
+     * @param {Document} doc - The Document object.
+     * @returns {object|null} The standardized chat data, or null.
+     */
+    extractChatGPTRoleHeaderData(doc) {
+      const headers = [...doc.querySelectorAll(CHATGPT_ROLE_HEADER_SELECTOR)];
+      if (headers.length === 0) return null;
+
+      const title =
+        doc.title.replace(CHATGPT_TITLE_REPLACE_TEXT, "").trim() ||
+        DEFAULT_CHAT_TITLE;
+      const messages = [];
+      let chatIndex = 1;
+
+      for (const header of headers) {
+        const isUser = header.getAttribute("data-conversation-role") === "user";
+        const author = isUser ? "user" : "ai";
+        const scope = header.parentElement;
+        if (!scope) continue;
+
+        const contentElem = isUser
+          ? scope.querySelector(CHATGPT_USER_BUBBLE_SELECTOR) ||
+            header.nextElementSibling
+          : scope.querySelector(CHATGPT_RESPONSE_BODY_SELECTOR) ||
+            header.nextElementSibling;
+        if (!contentElem) continue;
+
+        const contentText = contentElem.innerText.trim();
+        if (!contentText) continue;
+
+        messages.push({
+          id: `${author}-${chatIndex}-${Date.now()}-${Math.random()
+            .toString(36)
+            .substring(2, 9)}`,
+          author: author,
+          contentHtml: contentElem,
+          contentText: contentText,
+          timestamp: new Date(),
+          originalIndex: chatIndex,
+        });
+
+        if (!isUser) chatIndex++;
+      }
+      if (messages.length === 0) return null;
+
+      const _parsedTitle = Utils.parseChatTitleAndTags(title);
+      return {
+        _raw_title: title,
+        title: _parsedTitle.title,
+        tags: _parsedTitle.tags,
+        author: CURRENT_PLATFORM,
+        messages: messages,
+        messageCount: messages.filter((m) => m.author === "user").length,
+        exportedAt: new Date(),
+        exporterVersion: EXPORTER_VERSION,
+        threadUrl: Utils.getCleanUrl(),
+      };
+    },
+
+    /**
      * Extracts chat data from ChatGPT's DOM structure.
      * @param {Document} doc - The Document object.
      * @returns {object|null} The standardized chat data, or null.
      */
     extractChatGPTChatData(doc) {
       const articles = [...doc.querySelectorAll(CHATGPT_ARTICLE_SELECTOR)];
-      if (articles.length === 0) return null;
+      if (articles.length === 0) {
+        return ChatExporter.extractChatGPTRoleHeaderData(doc);
+      }
 
       let title =
         doc.title.replace(CHATGPT_TITLE_REPLACE_TEXT, "").trim() ||
