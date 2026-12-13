@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.1.2
+// @version      3.1.3
 // @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Fork fixes user turn display issues.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -25,7 +25,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.1.2";
+  const EXPORTER_VERSION = "3.1.3";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -347,8 +347,14 @@
 
   const CLAUDE = "claude";
   const CLAUDE_HOSTNAMES = ["claude.ai"];
-  const CLAUDE_MESSAGE_SELECTOR =
-    ".font-claude-response:not(#markdown-artifact), [data-testid='user-message']";
+  // Claude dropped `.font-claude-response` (late 2026). Assistant turns are now
+  // `div.group/message-row[data-is-streaming]`; keep the legacy class as a fallback.
+  const CLAUDE_AI_MESSAGE_SELECTOR =
+    "[data-is-streaming], .font-claude-response:not(#markdown-artifact)";
+  const CLAUDE_MESSAGE_SELECTOR = `${CLAUDE_AI_MESSAGE_SELECTOR}, [data-testid='user-message']`;
+  const CLAUDE_MARKDOWN_SELECTOR = ".standard-markdown, .progressive-markdown";
+  // Collapsible "Thought for…" / "Used <tool>" rows
+  const CLAUDE_STATUS_SELECTOR = ".group\\/status";
   const CLAUDE_USER_MESSAGE_SELECTOR = '[data-testid="user-message"]';
   const CLAUDE_THINKING_BLOCK_CLASS = "transition-all";
   const CLAUDE_ARTIFACT_BLOCK_CELL = ".artifact-block-cell";
@@ -752,8 +758,21 @@
           // For user messages, the entire div is the content
           messageContentHtml = item;
           messageContentText = item.innerText.trim();
+        } else if (item.matches("[data-is-streaming]")) {
+          // Current Claude DOM: the reply is one or more markdown blocks
+          // (text before/after tool calls). Skip thinking/tool-status rows,
+          // artifact cards, and markdown nested inside another markdown block.
+          const claudeResponseContent = document.createElement("div");
+          item.querySelectorAll(CLAUDE_MARKDOWN_SELECTOR).forEach((md) => {
+            if (md.parentElement.closest(CLAUDE_MARKDOWN_SELECTOR)) return;
+            if (md.closest(CLAUDE_STATUS_SELECTOR)) return;
+            if (md.closest(CLAUDE_ARTIFACT_BLOCK_CELL)) return;
+            claudeResponseContent.appendChild(md.cloneNode(true));
+          });
+          messageContentHtml = claudeResponseContent;
+          messageContentText = claudeResponseContent.innerText.trim();
         } else {
-          // For Claude messages, we need to filter out "thinking" blocks
+          // Legacy Claude DOM (.font-claude-response): filter out "thinking" blocks
           const claudeResponseContent = document.createElement("div");
           Array.from(item.children).forEach((child) => {
             const isThinkingBlock = child.className.includes(
