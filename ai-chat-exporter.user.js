@@ -10,6 +10,7 @@
 // @match        https://chatgpt.com/*
 // @match        https://claude.ai/*
 // @match        https://www.copilot.com/*
+// @match        https://copilot.cloud.microsoft/*
 // @match        https://gemini.google.com/*
 // @match        https://grok.com/*
 // @grant        GM_getValue
@@ -353,7 +354,7 @@
   const CLAUDE_ARTIFACT_BLOCK_CELL = ".artifact-block-cell";
 
   const COPILOT = "copilot";
-  const COPILOT_HOSTNAMES = ["www.copilot.com"];
+  const COPILOT_HOSTNAMES = ["www.copilot.com", "https://copilot.cloud.microsoft"];
   const COPILOT_MESSAGE_SELECTOR = ".group\\/user-message, .group\\/ai-message";
   const COPILOT_USER_MESSAGE_SELECTOR = ".group\\/user-message";
   const COPILOT_BOT_MESSAGE_SELECTOR = ".group\\/ai-message";
