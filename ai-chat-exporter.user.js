@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.1.3
+// @version      3.1.4
 // @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Fork fixes user turn display issues.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -25,7 +25,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.1.3";
+  const EXPORTER_VERSION = "3.1.4";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -360,10 +360,18 @@
   const CLAUDE_ARTIFACT_BLOCK_CELL = ".artifact-block-cell";
 
   const COPILOT = "copilot";
-  const COPILOT_HOSTNAMES = ["www.copilot.com", "https://copilot.cloud.microsoft"];
+  // Match against location.hostname, so no protocol prefix here.
+  const COPILOT_HOSTNAMES = ["www.copilot.com", "copilot.cloud.microsoft"];
   const COPILOT_MESSAGE_SELECTOR = ".group\\/user-message, .group\\/ai-message";
   const COPILOT_USER_MESSAGE_SELECTOR = ".group\\/user-message";
   const COPILOT_BOT_MESSAGE_SELECTOR = ".group\\/ai-message";
+  // Microsoft 365 Copilot (copilot.cloud.microsoft) uses a different DOM:
+  // one turn element holding the question and the reply.
+  const M365_COPILOT_TURN_SELECTOR =
+    '[data-testid="m365-chat-llm-web-ui-chat-message"]';
+  const M365_COPILOT_USER_TEXT_SELECTOR = '[data-testid="chatOutput"]';
+  const M365_COPILOT_USER_FALLBACK_SELECTOR = '[data-testid="chatQuestion"]';
+  const M365_COPILOT_REPLY_SELECTOR = '[data-testid="markdown-reply"]';
 
   const GROK = "grok";
   const GROK_HOSTNAMES = ["grok.com"];
@@ -830,13 +838,86 @@
     },
 
     /**
+     * Extracts chat data from Microsoft 365 Copilot (copilot.cloud.microsoft).
+     * Each turn element contains the user's question (chatQuestion, whose
+     * chatOutput child holds just the typed text, without the "You said:"
+     * label or attachment chips) and Copilot's reply (markdown-reply).
+     * @param {Document} doc - The Document object.
+     * @returns {object|null} The standardized chat data, or null.
+     */
+    extractM365CopilotChatData(doc) {
+      const turns = [...doc.querySelectorAll(M365_COPILOT_TURN_SELECTOR)];
+      if (turns.length === 0) return null;
+
+      const messages = [];
+      let chatIndex = 1;
+      const newId = (author) =>
+        `${author}-${chatIndex}-${Date.now()}-${Math.random()
+          .toString(36)
+          .substring(2, 9)}`;
+
+      for (const turn of turns) {
+        const userElem =
+          turn.querySelector(M365_COPILOT_USER_TEXT_SELECTOR) ||
+          turn.querySelector(M365_COPILOT_USER_FALLBACK_SELECTOR);
+        const userText = userElem ? userElem.innerText.trim() : "";
+        if (userText) {
+          messages.push({
+            id: newId("user"),
+            author: "user",
+            contentHtml: userElem,
+            contentText: userText,
+            timestamp: new Date(),
+            originalIndex: chatIndex,
+          });
+        }
+
+        const replyElem = turn.querySelector(M365_COPILOT_REPLY_SELECTOR);
+        const replyText = replyElem ? replyElem.innerText.trim() : "";
+        if (replyText) {
+          messages.push({
+            id: newId("ai"),
+            author: "ai",
+            contentHtml: replyElem.cloneNode(true),
+            contentText: replyText,
+            timestamp: new Date(),
+            originalIndex: chatIndex,
+          });
+          chatIndex++;
+        }
+      }
+      if (messages.length === 0) return null;
+
+      let rawTitle = (doc.title || "")
+        .replace(/^\s*Microsoft[_\s-]*(365\s*)?Copilot.*$/i, "")
+        .replace(/\s*[-–|]\s*(Microsoft\s*365\s*)?Copilot.*$/i, "")
+        .trim();
+      if (!rawTitle) rawTitle = "Copilot Conversation";
+
+      const _parsedTitle = Utils.parseChatTitleAndTags(rawTitle);
+      return {
+        _raw_title: rawTitle,
+        title: _parsedTitle.title,
+        tags: _parsedTitle.tags,
+        author: COPILOT,
+        messages: messages,
+        messageCount: messages.filter((m) => m.author === "user").length,
+        exportedAt: new Date(),
+        exporterVersion: EXPORTER_VERSION,
+        threadUrl: Utils.getCleanUrl(),
+      };
+    },
+
+    /**
      * Extracts chat data from Copilot's DOM structure.
      * @param {Document} doc - The Document object.
      * @returns {object|null} The standardized chat data, or null.
      */
     extractCopilotChatData(doc) {
       const messageItems = [...doc.querySelectorAll(COPILOT_MESSAGE_SELECTOR)];
-      if (messageItems.length === 0) return null;
+      if (messageItems.length === 0) {
+        return ChatExporter.extractM365CopilotChatData(doc);
+      }
 
       const messages = [];
       let chatIndex = 1;
