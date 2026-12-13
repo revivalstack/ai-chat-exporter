@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.1.4
+// @version      3.1.5
 // @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Fork fixes user turn display issues.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -25,7 +25,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.1.4";
+  const EXPORTER_VERSION = "3.1.5";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -872,13 +872,20 @@
           });
         }
 
-        const replyElem = turn.querySelector(M365_COPILOT_REPLY_SELECTOR);
-        const replyText = replyElem ? replyElem.innerText.trim() : "";
+        // A turn can hold several markdown-reply elements; the first is often
+        // an empty placeholder. Keep every non-empty, top-level one in order.
+        const replyElem = document.createElement("div");
+        turn.querySelectorAll(M365_COPILOT_REPLY_SELECTOR).forEach((md) => {
+          if (md.parentElement.closest(M365_COPILOT_REPLY_SELECTOR)) return;
+          if (!md.innerText.trim()) return;
+          replyElem.appendChild(md.cloneNode(true));
+        });
+        const replyText = replyElem.innerText.trim();
         if (replyText) {
           messages.push({
             id: newId("ai"),
             author: "ai",
-            contentHtml: replyElem.cloneNode(true),
+            contentHtml: replyElem,
             contentText: replyText,
             timestamp: new Date(),
             originalIndex: chatIndex,
