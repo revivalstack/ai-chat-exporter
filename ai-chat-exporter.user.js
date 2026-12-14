@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.1.6
+// @version      3.1.7
 // @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Fork fixes user turn display issues.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -25,7 +25,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.1.6";
+  const EXPORTER_VERSION = "3.1.7";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -365,6 +365,8 @@
   // Collapsible "Thought for…" / "Used <tool>" rows
   const CLAUDE_STATUS_SELECTOR = ".group\\/status";
   const CLAUDE_USER_MESSAGE_SELECTOR = '[data-testid="user-message"]';
+  // One per message; empty placeholder when scrolled out of view
+  const CLAUDE_TURN_SELECTOR = ".shell-turn";
   const CLAUDE_THINKING_BLOCK_CLASS = "transition-all";
   const CLAUDE_ARTIFACT_BLOCK_CELL = ".artifact-block-cell";
 
@@ -687,32 +689,39 @@
      * @param {Document} doc - The Document object.
      * @returns {object|null} The standardized chat data, or null.
      */
-    // Cache of ChatGPT turns seen in the current chat. ChatGPT virtualizes the
-    // thread (only turns near the viewport are in the DOM), so turns that
-    // scroll away are kept here as clones, in conversation order.
-    _chatgptTurnCache: { url: null, order: [], clones: new Map() },
+    // Cache of turns seen in the current chat, for sites that virtualize the
+    // thread (only turns near the viewport are in the DOM): ChatGPT and Claude.
+    // Turns that scroll away are kept as clones, in conversation order.
+    _turnCache: { url: null, order: [], clones: new Map(), positions: new Map() },
 
     /**
-     * Records the ChatGPT turns currently in the DOM into the turn cache and
-     * returns the full, ordered list of turn elements (live where rendered,
-     * cached clones otherwise).
+     * Records the turns currently in the DOM into the turn cache and returns
+     * the full, ordered list of turn elements (live where rendered, cached
+     * clones otherwise).
      * @param {Document} doc - The Document object.
+     * @param {object} opts
+     * @param {string} opts.turnSelector - Selects turn elements.
+     * @param {function(Element): (string|null)} opts.keyOf - Stable key of a
+     *   turn, or null to skip it (e.g. an empty placeholder).
+     * @param {function(Element): (number|null)} [opts.positionOf] - Absolute
+     *   position of a turn in the chat, if the site provides one.
      * @returns {Element[]} Ordered turn elements.
      */
-    collectChatGPTTurns(doc) {
-      const cache = ChatExporter._chatgptTurnCache;
+    collectVirtualTurns(doc, { turnSelector, keyOf, positionOf }) {
+      const cache = ChatExporter._turnCache;
       const url = Utils.getCleanUrl();
       if (cache.url !== url) {
         cache.url = url;
         cache.order = [];
         cache.clones = new Map();
+        cache.positions = new Map();
       }
 
-      const live = [...doc.querySelectorAll(CHATGPT_TURN_SELECTOR)].filter(
-        (t) => t.querySelector(CHATGPT_ROLE_HEADER_SELECTOR)
-      );
       const liveByKey = new Map();
-      live.forEach((t) => liveByKey.set(t.getAttribute("data-turn-key"), t));
+      doc.querySelectorAll(turnSelector).forEach((t) => {
+        const key = keyOf(t);
+        if (key && !liveByKey.has(key)) liveByKey.set(key, t);
+      });
       const liveKeys = [...liveByKey.keys()];
 
       // Merge the rendered window into the known order. Rendered turns are
@@ -736,11 +745,53 @@
         }
       }
 
-      liveByKey.forEach((el, key) => cache.clones.set(key, el.cloneNode(true)));
+      liveByKey.forEach((el, key) => {
+        cache.clones.set(key, el.cloneNode(true));
+        const pos = positionOf ? positionOf(el) : null;
+        if (Number.isFinite(pos)) cache.positions.set(key, pos);
+      });
+
+      // If the site gives absolute positions for every turn, trust those.
+      if (order.length && order.every((k) => cache.positions.has(k))) {
+        order.sort((a, b) => cache.positions.get(a) - cache.positions.get(b));
+      }
 
       return order
         .map((key) => liveByKey.get(key) || cache.clones.get(key))
         .filter(Boolean);
+    },
+
+    /** ChatGPT turns: [data-turn-key] elements holding a role heading. */
+    collectChatGPTTurns(doc) {
+      return ChatExporter.collectVirtualTurns(doc, {
+        turnSelector: CHATGPT_TURN_SELECTOR,
+        keyOf: (t) =>
+          t.querySelector(CHATGPT_ROLE_HEADER_SELECTOR)
+            ? t.getAttribute("data-turn-key")
+            : null,
+      });
+    },
+
+    /**
+     * Claude turns: one .shell-turn per message. Off-screen ones are empty
+     * placeholders; rendered ones carry data-turn-key and an absolute
+     * data-message-position.
+     */
+    collectClaudeTurns(doc) {
+      return ChatExporter.collectVirtualTurns(doc, {
+        turnSelector: CLAUDE_TURN_SELECTOR,
+        keyOf: (t) =>
+          t.querySelector(CLAUDE_MESSAGE_SELECTOR)
+            ? t.querySelector("[data-turn-key]")?.getAttribute("data-turn-key")
+            : null,
+        positionOf: (t) =>
+          parseInt(
+            t
+              .querySelector("[data-message-position]")
+              ?.getAttribute("data-message-position"),
+            10
+          ),
+      });
     },
 
     extractChatGPTRoleHeaderData(doc) {
@@ -899,7 +950,12 @@
      * @returns {object|null} The standardized chat data, or null.
      */
     extractClaudeChatData(doc) {
-      const messageItems = [...doc.querySelectorAll(CLAUDE_MESSAGE_SELECTOR)];
+      // Claude virtualizes long chats; read messages from the turn cache when
+      // turns can be identified, otherwise from the page as before.
+      const turns = ChatExporter.collectClaudeTurns(doc);
+      const messageItems = turns.length
+        ? turns.flatMap((t) => [...t.querySelectorAll(CLAUDE_MESSAGE_SELECTOR)])
+        : [...doc.querySelectorAll(CLAUDE_MESSAGE_SELECTOR)];
       if (messageItems.length === 0) return null;
 
       const messages = [];
@@ -919,7 +975,9 @@
         if (isUser) {
           // For user messages, the entire div is the content
           messageContentHtml = item;
-          messageContentText = item.innerText.trim();
+          messageContentText = (
+            item.isConnected ? item.innerText : item.textContent
+          ).trim();
         } else if (item.matches("[data-is-streaming]")) {
           // Current Claude DOM: the reply is one or more markdown blocks
           // (text before/after tool calls). Skip thinking/tool-status rows,
@@ -2602,19 +2660,11 @@
         case CHATGPT:
           freshChatData = ChatExporter.extractChatGPTChatData(document);
           // Once per chat, scroll through the virtualized thread to load all turns
-          if (
-            freshChatData &&
-            UIManager._chatgptScanUrl !== Utils.getCleanUrl()
-          ) {
-            clearTimeout(UIManager._chatgptScanTimer);
-            UIManager._chatgptScanTimer = setTimeout(
-              () => UIManager.scanChatGPTTurns(),
-              1500
-            );
-          }
+          if (freshChatData) UIManager.scheduleVirtualScan();
           break;
         case CLAUDE:
           freshChatData = ChatExporter.extractClaudeChatData(document);
+          if (freshChatData) UIManager.scheduleVirtualScan();
           break;
         case COPILOT:
           freshChatData = ChatExporter.extractCopilotChatData(document);
@@ -3128,21 +3178,53 @@
      * Attempts to auto-scroll the Gemini chat to the top to load all messages.
      * This function uses an iterative approach to handle dynamic loading.
      */
-    _chatgptScanUrl: null, // Chat URL already scanned (or being scanned)
+    _virtualScanUrl: null, // Chat URL already scanned (or being scanned)
 
     /**
-     * ChatGPT only keeps turns near the viewport in the DOM. Scroll through
-     * the thread once per chat so every turn is seen and cached, then put the
-     * scroll position back. Respects the auto-scroll setting.
+     * Per-site hooks for virtualized threads: how to find a turn element (to
+     * locate the scroll container) and how to record the rendered turns.
      */
-    scanChatGPTTurns: async function () {
-      if (CURRENT_PLATFORM !== CHATGPT) return;
+    getVirtualThreadConfig() {
+      switch (CURRENT_PLATFORM) {
+        case CHATGPT:
+          return {
+            firstTurn: () => document.querySelector("[data-virtualized-turn]"),
+            collect: () => ChatExporter.collectChatGPTTurns(document),
+          };
+        case CLAUDE:
+          return {
+            firstTurn: () => document.querySelector(CLAUDE_TURN_SELECTOR),
+            collect: () => ChatExporter.collectClaudeTurns(document),
+          };
+        default:
+          return null;
+      }
+    },
+
+    /** Schedules a one-time scan of the current chat once the page settles. */
+    scheduleVirtualScan() {
+      if (UIManager._virtualScanUrl === Utils.getCleanUrl()) return;
+      clearTimeout(UIManager._virtualScanTimer);
+      UIManager._virtualScanTimer = setTimeout(
+        () => UIManager.scanVirtualTurns(),
+        1500
+      );
+    },
+
+    /**
+     * ChatGPT and Claude only keep turns near the viewport in the DOM. Scroll
+     * through the thread once per chat so every turn is seen and cached, then
+     * put the scroll position back. Respects the auto-scroll setting.
+     */
+    scanVirtualTurns: async function () {
+      const config = UIManager.getVirtualThreadConfig();
+      if (!config) return;
       if (UIManager.autoScrollEnabled === false) return;
 
       const url = Utils.getCleanUrl();
-      if (UIManager._chatgptScanUrl === url) return;
+      if (UIManager._virtualScanUrl === url) return;
 
-      const firstTurn = document.querySelector("[data-virtualized-turn]");
+      const firstTurn = config.firstTurn();
       if (!firstTurn) return; // Not the virtualized layout, or not loaded yet
 
       let scroller = firstTurn.parentElement;
@@ -3157,7 +3239,7 @@
       }
       if (!scroller) return; // Everything fits on screen
 
-      UIManager._chatgptScanUrl = url;
+      UIManager._virtualScanUrl = url;
       const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       const startTop = scroller.scrollTop;
       const wasAtBottom =
@@ -3166,18 +3248,18 @@
       scroller.scrollTop = 0;
       await delay(600);
       // Rebuild the order from this top-to-bottom pass (clones are kept)
-      ChatExporter._chatgptTurnCache.order = [];
-      ChatExporter.collectChatGPTTurns(document);
+      ChatExporter._turnCache.order = [];
+      config.collect();
 
       // Step down until the bottom is reached and the height stops changing
-      // (ChatGPT replaces estimated heights with measured ones as it renders).
+      // (sites replace estimated heights with measured ones as they render).
       let steps = 0;
       let stableAtEnd = 0;
       let lastHeight = -1;
       while (steps++ < 2000 && Utils.getCleanUrl() === url) {
         scroller.scrollTop += scroller.clientHeight * 0.5;
         await delay(120);
-        ChatExporter.collectChatGPTTurns(document);
+        config.collect();
         const atEnd =
           scroller.scrollTop + scroller.clientHeight >=
           scroller.scrollHeight - 2;
