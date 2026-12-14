@@ -687,8 +687,70 @@
      * @param {Document} doc - The Document object.
      * @returns {object|null} The standardized chat data, or null.
      */
+    // Cache of ChatGPT turns seen in the current chat. ChatGPT virtualizes the
+    // thread (only turns near the viewport are in the DOM), so turns that
+    // scroll away are kept here as clones, in conversation order.
+    _chatgptTurnCache: { url: null, order: [], clones: new Map() },
+
+    /**
+     * Records the ChatGPT turns currently in the DOM into the turn cache and
+     * returns the full, ordered list of turn elements (live where rendered,
+     * cached clones otherwise).
+     * @param {Document} doc - The Document object.
+     * @returns {Element[]} Ordered turn elements.
+     */
+    collectChatGPTTurns(doc) {
+      const cache = ChatExporter._chatgptTurnCache;
+      const url = Utils.getCleanUrl();
+      if (cache.url !== url) {
+        cache.url = url;
+        cache.order = [];
+        cache.clones = new Map();
+      }
+
+      const live = [...doc.querySelectorAll(CHATGPT_TURN_SELECTOR)].filter(
+        (t) => t.querySelector(CHATGPT_ROLE_HEADER_SELECTOR)
+      );
+      const liveByKey = new Map();
+      live.forEach((t) => liveByKey.set(t.getAttribute("data-turn-key"), t));
+      const liveKeys = [...liveByKey.keys()];
+
+      // Merge the rendered window into the known order. Rendered turns are
+      // contiguous, so unknown keys go right after the previous known key
+      // (or before the first known key if they precede every known one).
+      const order = cache.order;
+      const firstKnown = liveKeys.findIndex((k) => order.includes(k));
+      if (firstKnown === -1) {
+        order.push(...liveKeys);
+      } else {
+        let insertAt = order.indexOf(liveKeys[firstKnown]);
+        order.splice(insertAt, 0, ...liveKeys.slice(0, firstKnown));
+        insertAt += firstKnown;
+        for (let i = firstKnown + 1; i < liveKeys.length; i++) {
+          const idx = order.indexOf(liveKeys[i]);
+          if (idx === -1) {
+            order.splice(++insertAt, 0, liveKeys[i]);
+          } else {
+            insertAt = idx;
+          }
+        }
+      }
+
+      liveByKey.forEach((el, key) => cache.clones.set(key, el.cloneNode(true)));
+
+      return order
+        .map((key) => liveByKey.get(key) || cache.clones.get(key))
+        .filter(Boolean);
+    },
+
     extractChatGPTRoleHeaderData(doc) {
-      const headers = [...doc.querySelectorAll(CHATGPT_ROLE_HEADER_SELECTOR)];
+      const turns = ChatExporter.collectChatGPTTurns(doc);
+      // Fall back to the page's headings if turns can't be identified
+      const headers = turns.length
+        ? turns.flatMap((t) => [
+            ...t.querySelectorAll(CHATGPT_ROLE_HEADER_SELECTOR),
+          ])
+        : [...doc.querySelectorAll(CHATGPT_ROLE_HEADER_SELECTOR)];
       if (headers.length === 0) return null;
 
       const title =
@@ -710,7 +772,11 @@
             header.nextElementSibling;
         if (!contentElem) continue;
 
-        const contentText = contentElem.innerText.trim();
+        const contentText = (
+          contentElem.isConnected
+            ? contentElem.innerText
+            : contentElem.textContent
+        ).trim();
         if (!contentText) continue;
 
         // The date/time ChatGPT shows above a turn, if any (user messages only)
@@ -2535,6 +2601,17 @@
       switch (CURRENT_PLATFORM) {
         case CHATGPT:
           freshChatData = ChatExporter.extractChatGPTChatData(document);
+          // Once per chat, scroll through the virtualized thread to load all turns
+          if (
+            freshChatData &&
+            UIManager._chatgptScanUrl !== Utils.getCleanUrl()
+          ) {
+            clearTimeout(UIManager._chatgptScanTimer);
+            UIManager._chatgptScanTimer = setTimeout(
+              () => UIManager.scanChatGPTTurns(),
+              1500
+            );
+          }
           break;
         case CLAUDE:
           freshChatData = ChatExporter.extractClaudeChatData(document);
@@ -3051,6 +3128,75 @@
      * Attempts to auto-scroll the Gemini chat to the top to load all messages.
      * This function uses an iterative approach to handle dynamic loading.
      */
+    _chatgptScanUrl: null, // Chat URL already scanned (or being scanned)
+
+    /**
+     * ChatGPT only keeps turns near the viewport in the DOM. Scroll through
+     * the thread once per chat so every turn is seen and cached, then put the
+     * scroll position back. Respects the auto-scroll setting.
+     */
+    scanChatGPTTurns: async function () {
+      if (CURRENT_PLATFORM !== CHATGPT) return;
+      if (UIManager.autoScrollEnabled === false) return;
+
+      const url = Utils.getCleanUrl();
+      if (UIManager._chatgptScanUrl === url) return;
+
+      const firstTurn = document.querySelector("[data-virtualized-turn]");
+      if (!firstTurn) return; // Not the virtualized layout, or not loaded yet
+
+      let scroller = firstTurn.parentElement;
+      while (
+        scroller &&
+        !(
+          scroller.scrollHeight > scroller.clientHeight + 50 &&
+          /auto|scroll/.test(getComputedStyle(scroller).overflowY)
+        )
+      ) {
+        scroller = scroller.parentElement;
+      }
+      if (!scroller) return; // Everything fits on screen
+
+      UIManager._chatgptScanUrl = url;
+      const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const startTop = scroller.scrollTop;
+      const wasAtBottom =
+        startTop + scroller.clientHeight >= scroller.scrollHeight - 5;
+
+      scroller.scrollTop = 0;
+      await delay(600);
+      // Rebuild the order from this top-to-bottom pass (clones are kept)
+      ChatExporter._chatgptTurnCache.order = [];
+      ChatExporter.collectChatGPTTurns(document);
+
+      // Step down until the bottom is reached and the height stops changing
+      // (ChatGPT replaces estimated heights with measured ones as it renders).
+      let steps = 0;
+      let stableAtEnd = 0;
+      let lastHeight = -1;
+      while (steps++ < 2000 && Utils.getCleanUrl() === url) {
+        scroller.scrollTop += scroller.clientHeight * 0.5;
+        await delay(120);
+        ChatExporter.collectChatGPTTurns(document);
+        const atEnd =
+          scroller.scrollTop + scroller.clientHeight >=
+          scroller.scrollHeight - 2;
+        if (atEnd) {
+          if (scroller.scrollHeight === lastHeight) {
+            if (++stableAtEnd > 3) break;
+          } else {
+            stableAtEnd = 0;
+          }
+          lastHeight = scroller.scrollHeight;
+        }
+      }
+
+      if (Utils.getCleanUrl() === url) {
+        scroller.scrollTop = wasAtBottom ? scroller.scrollHeight : startTop;
+      }
+      UIManager.addOutlineControls();
+    },
+
     autoScrollToTop: async function () {
       if (UIManager.autoScrollEnabled === false) return; // Exit early if disabled
 
