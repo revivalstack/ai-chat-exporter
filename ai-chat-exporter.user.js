@@ -340,6 +340,9 @@
   const CHATGPT_ROLE_HEADER_SELECTOR = "h4[data-conversation-role]";
   const CHATGPT_RESPONSE_BODY_SELECTOR = "[data-response-body]";
   const CHATGPT_USER_BUBBLE_SELECTOR = "[data-user-message-bubble]";
+  // Date separators ChatGPT shows at the start of a chat and after long gaps
+  const CHATGPT_TURN_SELECTOR = "[data-turn-key]";
+  const CHATGPT_TURN_TIME_SELECTOR = '[role="separator"] time[datetime]';
 
   const GEMINI = "gemini";
   const GEMINI_HOSTNAMES = ["gemini.google.com"];
@@ -710,6 +713,20 @@
         const contentText = contentElem.innerText.trim();
         if (!contentText) continue;
 
+        // The date/time ChatGPT shows above a turn, if any (user messages only)
+        let sentAt = null;
+        let sentAtLabel = "";
+        if (isUser) {
+          const timeEl = header
+            .closest(CHATGPT_TURN_SELECTOR)
+            ?.querySelector(CHATGPT_TURN_TIME_SELECTOR);
+          const parsed = timeEl && new Date(timeEl.getAttribute("datetime"));
+          if (parsed && !isNaN(parsed)) {
+            sentAt = parsed;
+            sentAtLabel = timeEl.textContent.replace(/\s+/g, " ").trim();
+          }
+        }
+
         messages.push({
           id: `${author}-${chatIndex}-${Date.now()}-${Math.random()
             .toString(36)
@@ -718,6 +735,8 @@
           contentHtml: contentElem,
           contentText: contentText,
           timestamp: new Date(),
+          sentAt: sentAt,
+          sentAtLabel: sentAtLabel,
           originalIndex: chatIndex,
         });
 
@@ -1508,8 +1527,13 @@
           toc += `- [${exportChatIndex}: ${Utils.escapeMd(
             preview
           )}](#chat-${exportChatIndex})\n`;
+          const sentAtLine = msg.sentAt
+            ? `*${msg.sentAtLabel || msg.sentAt.toLocaleString()}*\n\n`
+            : "";
           content +=
-            `## chat-${exportChatIndex}\n\n> ` +
+            `## chat-${exportChatIndex}\n\n` +
+            sentAtLine +
+            "> " +
             msg.contentText.replace(/\n/g, "\n> ") +
             "\n\n";
         } else {
@@ -1598,6 +1622,7 @@
         messages: chatData.messages.map((msg) => ({
           id: msg.id.split("-").slice(0, 2).join("-"), // Keep the ID for reference in JSON
           author: msg.author,
+          ...(msg.sentAt ? { timestamp: msg.sentAt.toISOString() } : {}),
           content: processMessageContent(msg),
         })),
       };
