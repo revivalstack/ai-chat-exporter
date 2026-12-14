@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.1.0
-// @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON.
+// @version      3.1.7
+// @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Fork fixes user turn display issues.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
 // @license      MIT License
@@ -10,6 +10,7 @@
 // @match        https://chatgpt.com/*
 // @match        https://claude.ai/*
 // @match        https://www.copilot.com/*
+// @match        https://copilot.cloud.microsoft/*
 // @match        https://gemini.google.com/*
 // @match        https://grok.com/*
 // @grant        GM_getValue
@@ -24,7 +25,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.1.0";
+  const EXPORTER_VERSION = "3.1.7";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -333,10 +334,20 @@
   const CHATGPT_USER_MESSAGE_INDICATOR = "you said";
   const CHATGPT_POPUP_DIV_CLASS = "popover";
   const CHATGPT_BUTTON_SPECIFIC_CLASS = "text-sm";
+  // ChatGPT redesign (late 2026): no more section[data-testid^=conversation-turn-].
+  // Each message has a hidden h4[data-conversation-role="user"|"assistant"];
+  // replies live in [data-response-body], questions in the user bubble.
+  const CHATGPT_ROLE_HEADER_SELECTOR = "h4[data-conversation-role]";
+  const CHATGPT_RESPONSE_BODY_SELECTOR = "[data-response-body]";
+  const CHATGPT_USER_BUBBLE_SELECTOR = "[data-user-message-bubble]";
+  // Date separators ChatGPT shows at the start of a chat and after long gaps
+  const CHATGPT_TURN_SELECTOR = "[data-turn-key]";
+  const CHATGPT_TURN_TIME_SELECTOR = '[role="separator"] time[datetime]';
 
   const GEMINI = "gemini";
   const GEMINI_HOSTNAMES = ["gemini.google.com"];
   const GEMINI_TITLE_REPLACE_TEXT = "Gemini - ";
+  const GEMINI_TITLE_SUFFIX_REGEX = /\s-\s(?:Google\s+Gemini|Gemini)$/i;
   const GEMINI_MESSAGE_ITEM_SELECTOR = "user-query, model-response";
   const GEMINI_SIDEBAR_ACTIVE_CHAT_SELECTOR =
     'a[data-test-id="conversation"].selected .conversation-title';
@@ -345,17 +356,33 @@
 
   const CLAUDE = "claude";
   const CLAUDE_HOSTNAMES = ["claude.ai"];
-  const CLAUDE_MESSAGE_SELECTOR =
-    ".font-claude-response:not(#markdown-artifact), [data-testid='user-message']";
+  // Claude dropped `.font-claude-response` (late 2026). Assistant turns are now
+  // `div.group/message-row[data-is-streaming]`; keep the legacy class as a fallback.
+  const CLAUDE_AI_MESSAGE_SELECTOR =
+    "[data-is-streaming], .font-claude-response:not(#markdown-artifact)";
+  const CLAUDE_MESSAGE_SELECTOR = `${CLAUDE_AI_MESSAGE_SELECTOR}, [data-testid='user-message']`;
+  const CLAUDE_MARKDOWN_SELECTOR = ".standard-markdown, .progressive-markdown";
+  // Collapsible "Thought for…" / "Used <tool>" rows
+  const CLAUDE_STATUS_SELECTOR = ".group\\/status";
   const CLAUDE_USER_MESSAGE_SELECTOR = '[data-testid="user-message"]';
+  // One per message; empty placeholder when scrolled out of view
+  const CLAUDE_TURN_SELECTOR = ".shell-turn";
   const CLAUDE_THINKING_BLOCK_CLASS = "transition-all";
   const CLAUDE_ARTIFACT_BLOCK_CELL = ".artifact-block-cell";
 
   const COPILOT = "copilot";
-  const COPILOT_HOSTNAMES = ["www.copilot.com"];
+  // Match against location.hostname, so no protocol prefix here.
+  const COPILOT_HOSTNAMES = ["www.copilot.com", "copilot.cloud.microsoft"];
   const COPILOT_MESSAGE_SELECTOR = ".group\\/user-message, .group\\/ai-message";
   const COPILOT_USER_MESSAGE_SELECTOR = ".group\\/user-message";
   const COPILOT_BOT_MESSAGE_SELECTOR = ".group\\/ai-message";
+  // Microsoft 365 Copilot (copilot.cloud.microsoft) uses a different DOM:
+  // one turn element holding the question and the reply.
+  const M365_COPILOT_TURN_SELECTOR =
+    '[data-testid="m365-chat-llm-web-ui-chat-message"]';
+  const M365_COPILOT_USER_TEXT_SELECTOR = '[data-testid="chatOutput"]';
+  const M365_COPILOT_USER_FALLBACK_SELECTOR = '[data-testid="chatQuestion"]';
+  const M365_COPILOT_REPLY_SELECTOR = '[data-testid="markdown-reply"]';
 
   const GROK = "grok";
   const GROK_HOSTNAMES = ["grok.com"];
@@ -452,7 +479,10 @@
         .map((n) => process(n))
         .join("");
       // Clean up excessive newlines (more than two)
-      return output.trim().replace(/\n{3,}/g, "\n\n");
+      return output
+        .trim()
+        .replace(/^[ \t]+(?=\n)/gm, "")
+        .replace(/\n{3,}/g, "\n\n");
     }
   }
   // --- Inlined Turndown.js - END ---
@@ -654,13 +684,207 @@
     _selectedMessageIds: new Set(), // Store IDs of selected messages for export
 
     /**
+     * Extracts chat data from the redesigned ChatGPT DOM, using the hidden
+     * role headings (h4[data-conversation-role]) in document order.
+     * @param {Document} doc - The Document object.
+     * @returns {object|null} The standardized chat data, or null.
+     */
+    // Cache of turns seen in the current chat, for sites that virtualize the
+    // thread (only turns near the viewport are in the DOM): ChatGPT and Claude.
+    // Turns that scroll away are kept as clones, in conversation order.
+    _turnCache: { url: null, order: [], clones: new Map(), positions: new Map() },
+
+    /**
+     * Records the turns currently in the DOM into the turn cache and returns
+     * the full, ordered list of turn elements (live where rendered, cached
+     * clones otherwise).
+     * @param {Document} doc - The Document object.
+     * @param {object} opts
+     * @param {string} opts.turnSelector - Selects turn elements.
+     * @param {function(Element): (string|null)} opts.keyOf - Stable key of a
+     *   turn, or null to skip it (e.g. an empty placeholder).
+     * @param {function(Element): (number|null)} [opts.positionOf] - Absolute
+     *   position of a turn in the chat, if the site provides one.
+     * @returns {Element[]} Ordered turn elements.
+     */
+    collectVirtualTurns(doc, { turnSelector, keyOf, positionOf }) {
+      const cache = ChatExporter._turnCache;
+      const url = Utils.getCleanUrl();
+      if (cache.url !== url) {
+        cache.url = url;
+        cache.order = [];
+        cache.clones = new Map();
+        cache.positions = new Map();
+      }
+
+      const liveByKey = new Map();
+      doc.querySelectorAll(turnSelector).forEach((t) => {
+        const key = keyOf(t);
+        if (key && !liveByKey.has(key)) liveByKey.set(key, t);
+      });
+      const liveKeys = [...liveByKey.keys()];
+
+      // Merge the rendered window into the known order. Rendered turns are
+      // contiguous, so unknown keys go right after the previous known key
+      // (or before the first known key if they precede every known one).
+      const order = cache.order;
+      const firstKnown = liveKeys.findIndex((k) => order.includes(k));
+      if (firstKnown === -1) {
+        order.push(...liveKeys);
+      } else {
+        let insertAt = order.indexOf(liveKeys[firstKnown]);
+        order.splice(insertAt, 0, ...liveKeys.slice(0, firstKnown));
+        insertAt += firstKnown;
+        for (let i = firstKnown + 1; i < liveKeys.length; i++) {
+          const idx = order.indexOf(liveKeys[i]);
+          if (idx === -1) {
+            order.splice(++insertAt, 0, liveKeys[i]);
+          } else {
+            insertAt = idx;
+          }
+        }
+      }
+
+      liveByKey.forEach((el, key) => {
+        cache.clones.set(key, el.cloneNode(true));
+        const pos = positionOf ? positionOf(el) : null;
+        if (Number.isFinite(pos)) cache.positions.set(key, pos);
+      });
+
+      // If the site gives absolute positions for every turn, trust those.
+      if (order.length && order.every((k) => cache.positions.has(k))) {
+        order.sort((a, b) => cache.positions.get(a) - cache.positions.get(b));
+      }
+
+      return order
+        .map((key) => liveByKey.get(key) || cache.clones.get(key))
+        .filter(Boolean);
+    },
+
+    /** ChatGPT turns: [data-turn-key] elements holding a role heading. */
+    collectChatGPTTurns(doc) {
+      return ChatExporter.collectVirtualTurns(doc, {
+        turnSelector: CHATGPT_TURN_SELECTOR,
+        keyOf: (t) =>
+          t.querySelector(CHATGPT_ROLE_HEADER_SELECTOR)
+            ? t.getAttribute("data-turn-key")
+            : null,
+      });
+    },
+
+    /**
+     * Claude turns: one .shell-turn per message. Off-screen ones are empty
+     * placeholders; rendered ones carry data-turn-key and an absolute
+     * data-message-position.
+     */
+    collectClaudeTurns(doc) {
+      return ChatExporter.collectVirtualTurns(doc, {
+        turnSelector: CLAUDE_TURN_SELECTOR,
+        keyOf: (t) =>
+          t.querySelector(CLAUDE_MESSAGE_SELECTOR)
+            ? t.querySelector("[data-turn-key]")?.getAttribute("data-turn-key")
+            : null,
+        positionOf: (t) =>
+          parseInt(
+            t
+              .querySelector("[data-message-position]")
+              ?.getAttribute("data-message-position"),
+            10
+          ),
+      });
+    },
+
+    extractChatGPTRoleHeaderData(doc) {
+      const turns = ChatExporter.collectChatGPTTurns(doc);
+      // Fall back to the page's headings if turns can't be identified
+      const headers = turns.length
+        ? turns.flatMap((t) => [
+            ...t.querySelectorAll(CHATGPT_ROLE_HEADER_SELECTOR),
+          ])
+        : [...doc.querySelectorAll(CHATGPT_ROLE_HEADER_SELECTOR)];
+      if (headers.length === 0) return null;
+
+      const title =
+        doc.title.replace(CHATGPT_TITLE_REPLACE_TEXT, "").trim() ||
+        DEFAULT_CHAT_TITLE;
+      const messages = [];
+      let chatIndex = 1;
+
+      for (const header of headers) {
+        const isUser = header.getAttribute("data-conversation-role") === "user";
+        const author = isUser ? "user" : "ai";
+        const scope = header.parentElement;
+        if (!scope) continue;
+
+        const contentElem = isUser
+          ? scope.querySelector(CHATGPT_USER_BUBBLE_SELECTOR) ||
+            header.nextElementSibling
+          : scope.querySelector(CHATGPT_RESPONSE_BODY_SELECTOR) ||
+            header.nextElementSibling;
+        if (!contentElem) continue;
+
+        const contentText = (
+          contentElem.isConnected
+            ? contentElem.innerText
+            : contentElem.textContent
+        ).trim();
+        if (!contentText) continue;
+
+        // The date/time ChatGPT shows above a turn, if any (user messages only)
+        let sentAt = null;
+        let sentAtLabel = "";
+        if (isUser) {
+          const timeEl = header
+            .closest(CHATGPT_TURN_SELECTOR)
+            ?.querySelector(CHATGPT_TURN_TIME_SELECTOR);
+          const parsed = timeEl && new Date(timeEl.getAttribute("datetime"));
+          if (parsed && !isNaN(parsed)) {
+            sentAt = parsed;
+            sentAtLabel = timeEl.textContent.replace(/\s+/g, " ").trim();
+          }
+        }
+
+        messages.push({
+          id: `${author}-${chatIndex}-${Date.now()}-${Math.random()
+            .toString(36)
+            .substring(2, 9)}`,
+          author: author,
+          contentHtml: contentElem,
+          contentText: contentText,
+          timestamp: new Date(),
+          sentAt: sentAt,
+          sentAtLabel: sentAtLabel,
+          originalIndex: chatIndex,
+        });
+
+        if (!isUser) chatIndex++;
+      }
+      if (messages.length === 0) return null;
+
+      const _parsedTitle = Utils.parseChatTitleAndTags(title);
+      return {
+        _raw_title: title,
+        title: _parsedTitle.title,
+        tags: _parsedTitle.tags,
+        author: CURRENT_PLATFORM,
+        messages: messages,
+        messageCount: messages.filter((m) => m.author === "user").length,
+        exportedAt: new Date(),
+        exporterVersion: EXPORTER_VERSION,
+        threadUrl: Utils.getCleanUrl(),
+      };
+    },
+
+    /**
      * Extracts chat data from ChatGPT's DOM structure.
      * @param {Document} doc - The Document object.
      * @returns {object|null} The standardized chat data, or null.
      */
     extractChatGPTChatData(doc) {
       const articles = [...doc.querySelectorAll(CHATGPT_ARTICLE_SELECTOR)];
-      if (articles.length === 0) return null;
+      if (articles.length === 0) {
+        return ChatExporter.extractChatGPTRoleHeaderData(doc);
+      }
 
       let title =
         doc.title.replace(CHATGPT_TITLE_REPLACE_TEXT, "").trim() ||
@@ -726,7 +950,12 @@
      * @returns {object|null} The standardized chat data, or null.
      */
     extractClaudeChatData(doc) {
-      const messageItems = [...doc.querySelectorAll(CLAUDE_MESSAGE_SELECTOR)];
+      // Claude virtualizes long chats; read messages from the turn cache when
+      // turns can be identified, otherwise from the page as before.
+      const turns = ChatExporter.collectClaudeTurns(doc);
+      const messageItems = turns.length
+        ? turns.flatMap((t) => [...t.querySelectorAll(CLAUDE_MESSAGE_SELECTOR)])
+        : [...doc.querySelectorAll(CLAUDE_MESSAGE_SELECTOR)];
       if (messageItems.length === 0) return null;
 
       const messages = [];
@@ -746,9 +975,24 @@
         if (isUser) {
           // For user messages, the entire div is the content
           messageContentHtml = item;
-          messageContentText = item.innerText.trim();
+          messageContentText = (
+            item.isConnected ? item.innerText : item.textContent
+          ).trim();
+        } else if (item.matches("[data-is-streaming]")) {
+          // Current Claude DOM: the reply is one or more markdown blocks
+          // (text before/after tool calls). Skip thinking/tool-status rows,
+          // artifact cards, and markdown nested inside another markdown block.
+          const claudeResponseContent = document.createElement("div");
+          item.querySelectorAll(CLAUDE_MARKDOWN_SELECTOR).forEach((md) => {
+            if (md.parentElement.closest(CLAUDE_MARKDOWN_SELECTOR)) return;
+            if (md.closest(CLAUDE_STATUS_SELECTOR)) return;
+            if (md.closest(CLAUDE_ARTIFACT_BLOCK_CELL)) return;
+            claudeResponseContent.appendChild(md.cloneNode(true));
+          });
+          messageContentHtml = claudeResponseContent;
+          messageContentText = claudeResponseContent.innerText.trim();
         } else {
-          // For Claude messages, we need to filter out "thinking" blocks
+          // Legacy Claude DOM (.font-claude-response): filter out "thinking" blocks
           const claudeResponseContent = document.createElement("div");
           Array.from(item.children).forEach((child) => {
             const isThinkingBlock = child.className.includes(
@@ -806,13 +1050,93 @@
     },
 
     /**
+     * Extracts chat data from Microsoft 365 Copilot (copilot.cloud.microsoft).
+     * Each turn element contains the user's question (chatQuestion, whose
+     * chatOutput child holds just the typed text, without the "You said:"
+     * label or attachment chips) and Copilot's reply (markdown-reply).
+     * @param {Document} doc - The Document object.
+     * @returns {object|null} The standardized chat data, or null.
+     */
+    extractM365CopilotChatData(doc) {
+      const turns = [...doc.querySelectorAll(M365_COPILOT_TURN_SELECTOR)];
+      if (turns.length === 0) return null;
+
+      const messages = [];
+      let chatIndex = 1;
+      const newId = (author) =>
+        `${author}-${chatIndex}-${Date.now()}-${Math.random()
+          .toString(36)
+          .substring(2, 9)}`;
+
+      for (const turn of turns) {
+        const userElem =
+          turn.querySelector(M365_COPILOT_USER_TEXT_SELECTOR) ||
+          turn.querySelector(M365_COPILOT_USER_FALLBACK_SELECTOR);
+        const userText = userElem ? userElem.innerText.trim() : "";
+        if (userText) {
+          messages.push({
+            id: newId("user"),
+            author: "user",
+            contentHtml: userElem,
+            contentText: userText,
+            timestamp: new Date(),
+            originalIndex: chatIndex,
+          });
+        }
+
+        // A turn can hold several markdown-reply elements; the first is often
+        // an empty placeholder. Keep every non-empty, top-level one in order.
+        const replyElem = document.createElement("div");
+        turn.querySelectorAll(M365_COPILOT_REPLY_SELECTOR).forEach((md) => {
+          if (md.parentElement.closest(M365_COPILOT_REPLY_SELECTOR)) return;
+          if (!md.innerText.trim()) return;
+          replyElem.appendChild(md.cloneNode(true));
+        });
+        const replyText = replyElem.innerText.trim();
+        if (replyText) {
+          messages.push({
+            id: newId("ai"),
+            author: "ai",
+            contentHtml: replyElem,
+            contentText: replyText,
+            timestamp: new Date(),
+            originalIndex: chatIndex,
+          });
+          chatIndex++;
+        }
+      }
+      if (messages.length === 0) return null;
+
+      let rawTitle = (doc.title || "")
+        .replace(/^\s*Microsoft[_\s-]*(365\s*)?Copilot.*$/i, "")
+        .replace(/\s*[-–|]\s*(Microsoft\s*365\s*)?Copilot.*$/i, "")
+        .trim();
+      if (!rawTitle) rawTitle = "Copilot Conversation";
+
+      const _parsedTitle = Utils.parseChatTitleAndTags(rawTitle);
+      return {
+        _raw_title: rawTitle,
+        title: _parsedTitle.title,
+        tags: _parsedTitle.tags,
+        author: COPILOT,
+        messages: messages,
+        messageCount: messages.filter((m) => m.author === "user").length,
+        exportedAt: new Date(),
+        exporterVersion: EXPORTER_VERSION,
+        threadUrl: Utils.getCleanUrl(),
+      };
+    },
+
+    /**
      * Extracts chat data from Copilot's DOM structure.
      * @param {Document} doc - The Document object.
      * @returns {object|null} The standardized chat data, or null.
      */
     extractCopilotChatData(doc) {
       const messageItems = [...doc.querySelectorAll(COPILOT_MESSAGE_SELECTOR)];
-      if (messageItems.length === 0) return null;
+      if (messageItems.length === 0) {
+        return ChatExporter.extractM365CopilotChatData(doc);
+      }
 
       const messages = [];
       let chatIndex = 1;
@@ -922,6 +1246,10 @@
         title = title.replace(GEMINI_TITLE_REPLACE_TEXT, "").trim();
       }
 
+      // Remove trailing provider suffixes that appear in browser titles,
+      // e.g. "My chat - Google Gemini" or "My chat - Gemini".
+      title = title.replace(GEMINI_TITLE_SUFFIX_REGEX, "").trim();
+
       // 4. Specifically strip the configurable chat title prefix
       // This ensures the filename doesn't include the status mark/prefix
       const configuredPrefix = GM_getValue(
@@ -957,6 +1285,22 @@
 
         if (!messageContentElem) continue;
 
+        const queryLines =
+          author === "user"
+            ? messageContentElem.querySelectorAll(".query-text-line")
+            : [];
+        const contentText = queryLines.length
+          ? Array.from(queryLines, (line) => {
+              const copy = line.cloneNode(true);
+              copy.querySelectorAll("br").forEach((br) => {
+                br.replaceWith(doc.createTextNode("\n"));
+              });
+              return copy.textContent.trim();
+            })
+              .join("\n")
+              .trim()
+          : messageContentElem.innerText.replace(/^you said\s+/i, "").trim();
+
         // Assign a unique ID to each message. This is crucial for selection.
         const messageId = `${author}-${chatIndex}-${Date.now()}-${Math.random()
           .toString(36)
@@ -966,9 +1310,8 @@
           id: messageId, // Unique ID
           author: author,
           contentHtml: messageContentElem, // Store the direct DOM Element
-          contentText: messageContentElem.innerText
-            .replace(/^you said\s+/i, "")
-            .trim(),
+          responseElem: author === "ai" ? item : null,
+          contentText: contentText,
           timestamp: new Date(),
           originalIndex: chatIndex, // Keep original index for outline
         });
@@ -1012,6 +1355,211 @@
         exporterVersion: EXPORTER_VERSION,
         threadUrl: Utils.getCleanUrl(),
       };
+    },
+
+    /**
+     * Expands collapsed Gemini source drawers before export.
+     * Call from background UI updates, never from initiateExport(), so the
+     * download remains synchronous for Safari's user-gesture requirements.
+     * @param {ParentNode} root - Document or container element.
+     */
+    expandGeminiSourcesInBackground(root = document) {
+      if (!root || !root.querySelectorAll) return;
+      const responses = Array.from(root.querySelectorAll("model-response"));
+      if (root.matches && root.matches("model-response")) {
+        responses.unshift(root);
+      }
+      responses.forEach((response) => {
+        if (response.dataset.aiExporterSourcesChecked === "true") return;
+        if (response.querySelector("sources-list a[href]")) {
+          response.dataset.aiExporterSourcesChecked = "true";
+          return;
+        }
+
+        const toggle = response.querySelector(
+          '.response-footer button[aria-expanded="false"], ' +
+            'sources-list button[aria-expanded="false"], ' +
+            'button[aria-label*="Sources" i][aria-expanded="false"], ' +
+            'button[aria-controls*="sources" i][aria-expanded="false"]'
+        );
+        if (!toggle) return;
+
+        response.dataset.aiExporterSourcesChecked = "true";
+        try {
+          toggle.click();
+        } catch (error) {
+          console.error("Could not expand Gemini source drawer:", error);
+        }
+      });
+    },
+
+    /**
+     * Clones and sanitizes a Gemini AI response for Markdown conversion.
+     * @param {object} msg - Standardized message from extractGeminiChatData.
+     * @returns {HTMLElement} Detached content clone.
+     */
+    prepareGeminiContentClone(msg) {
+      const sourceContent = msg && msg.contentHtml;
+      if (!sourceContent || !sourceContent.cloneNode) {
+        throw new TypeError("Gemini message content must be an HTMLElement");
+      }
+
+      const ownerDoc = sourceContent.ownerDocument || document;
+      const clone = sourceContent.cloneNode(true);
+      const sources = [];
+      const seenUrls = new Set();
+      const addSource = (rawHref, rawTitle) => {
+        if (!rawHref || typeof rawHref !== "string") return;
+        let url;
+        try {
+          url = new URL(rawHref.trim(), "https://gemini.google.com");
+        } catch (_) {
+          return;
+        }
+        if (
+          !["http:", "https:"].includes(url.protocol) ||
+          url.hostname === "gemini.google.com" ||
+          (url.hostname === "www.google.com" &&
+            url.pathname.startsWith("/search")) ||
+          seenUrls.has(url.href)
+        ) {
+          return;
+        }
+        seenUrls.add(url.href);
+        const title = (rawTitle || "")
+          .replace(/\s*\+\s*\d+$/, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        sources.push({
+          href: url.href,
+          title: title || url.hostname.replace(/^www\./, ""),
+        });
+      };
+
+      [msg.responseElem, clone].filter(Boolean).forEach((root) => {
+        root
+          .querySelectorAll(
+            "sources-list a[href], .sources-list a[href], .response-footer a[href], " +
+              "sources-carousel-inline a[href], source-footnote a[href], citation-chip a[href]"
+          )
+          .forEach((anchor) => {
+            addSource(anchor.getAttribute("href"), anchor.textContent);
+          });
+        root.querySelectorAll("[data-source-url]").forEach((element) => {
+          addSource(
+            element.getAttribute("data-source-url"),
+            element.textContent
+          );
+        });
+      });
+
+      clone
+        .querySelectorAll(
+          ".math-block, .math-inline, .katex-display, .katex, mjx-container, [data-math], [data-latex]"
+        )
+        .forEach((mathElement) => {
+          if (!clone.contains(mathElement)) return;
+          const tex =
+            mathElement.getAttribute("data-math") ||
+            mathElement.getAttribute("data-latex") ||
+            mathElement.getAttribute("data-tex") ||
+            mathElement.querySelector(
+              'annotation[encoding="application/x-tex"], annotation[encoding="application/x-latex"]'
+            )?.textContent;
+          if (!tex || !tex.trim()) return;
+
+          const className =
+            typeof mathElement.className === "string"
+              ? mathElement.className
+              : "";
+          const display =
+            className.includes("math-block") ||
+            className.includes("math-display") ||
+            className.includes("katex-display") ||
+            mathElement.getAttribute("display") === "true";
+          const formatted = display
+            ? `\n\n$$\n${tex.trim()}\n$$\n\n`
+            : `$${tex.trim()}$`;
+          mathElement.replaceWith(ownerDoc.createTextNode(formatted));
+        });
+
+      clone
+        .querySelectorAll(
+          "sources-carousel-inline, source-footnote, citation-chip, [class*='citation-chip'], sup[data-turn-source-index]"
+        )
+        .forEach((chip) => {
+          if (!clone.contains(chip)) return;
+          const anchor = chip.querySelector("a[href]");
+          const href = anchor && anchor.getAttribute("href");
+          if (!href || !/^https?:\/\//i.test(href)) {
+            chip.remove();
+            return;
+          }
+
+          addSource(href, anchor.textContent || chip.textContent);
+          const cleanAnchor = ownerDoc.createElement("a");
+          cleanAnchor.setAttribute("href", href);
+          cleanAnchor.textContent =
+            (anchor.textContent || chip.textContent || "")
+              .replace(/\s*\+\s*\d+$/, "")
+              .replace(/\s+/g, " ")
+              .trim() || "source";
+          const wrapper = ownerDoc.createElement("span");
+          wrapper.appendChild(ownerDoc.createTextNode(" ("));
+          wrapper.appendChild(cleanAnchor);
+          wrapper.appendChild(ownerDoc.createTextNode(")"));
+          chip.replaceWith(wrapper);
+        });
+
+      clone.querySelectorAll(".step-card").forEach((stepCard) => {
+        const semanticText = stepCard.querySelector(".cdk-visually-hidden");
+        if (!semanticText || !semanticText.textContent.trim()) return;
+        Array.from(stepCard.children)
+          .filter((child) => child.getAttribute("aria-hidden") === "true")
+          .forEach((badge) => badge.remove());
+        semanticText.classList.remove("cdk-visually-hidden");
+      });
+
+      clone
+        .querySelectorAll(
+          ".screen-reader-user-query-label, .table-footer, export-to-sheets-button, " +
+            ".follow-up-container, .suggestion-chips, .suggestion-chips-container, " +
+            ".conversation-starter, model-thoughts, .thoughts-container, " +
+            ".thoughts-wrapper, thinking-overlay, message-actions, thumb-up-button, " +
+            "thumb-down-button, copy-button, regenerate-button, " +
+            "sensitive-memories-banner, sources-list, .sources-list, " +
+            "mat-icon, gem-icon, gem-icon-button"
+        )
+        .forEach((element) => element.remove());
+
+      clone.querySelectorAll("button").forEach((button) => {
+        if (
+          button.matches(
+            '[aria-label*="Copy" i], [aria-label*="Like" i], ' +
+              '[aria-label*="Dislike" i], [aria-label*="Regenerate" i]'
+          )
+        ) {
+          button.remove();
+        }
+      });
+
+      if (sources.length > 0) {
+        const heading = ownerDoc.createElement("h4");
+        heading.textContent = "Sources";
+        const orderedList = ownerDoc.createElement("ol");
+        sources.forEach((source) => {
+          const item = ownerDoc.createElement("li");
+          const anchor = ownerDoc.createElement("a");
+          anchor.setAttribute("href", source.href);
+          anchor.textContent = source.title;
+          item.appendChild(anchor);
+          orderedList.appendChild(item);
+        });
+        clone.appendChild(heading);
+        clone.appendChild(orderedList);
+      }
+
+      return clone;
     },
 
     /**
@@ -1103,14 +1651,23 @@
           toc += `- [${exportChatIndex}: ${Utils.escapeMd(
             preview
           )}](#chat-${exportChatIndex})\n`;
+          const sentAtLine = msg.sentAt
+            ? `*${msg.sentAtLabel || msg.sentAt.toLocaleString()}*\n\n`
+            : "";
           content +=
-            `## chat-${exportChatIndex}\n\n> ` +
+            `## chat-${exportChatIndex}\n\n` +
+            sentAtLine +
+            "> " +
             msg.contentText.replace(/\n/g, "\n> ") +
             "\n\n";
         } else {
           let markdownContent;
           try {
-            markdownContent = turndownServiceInstance.turndown(msg.contentHtml);
+            const targetHtml =
+              chatData.author === GEMINI && msg.contentHtml
+                ? ChatExporter.prepareGeminiContentClone(msg)
+                : msg.contentHtml;
+            markdownContent = turndownServiceInstance.turndown(targetHtml);
           } catch (e) {
             console.error(
               `Error converting AI message ${msg.id} to Markdown:`,
@@ -1163,7 +1720,11 @@
         } else {
           let markdownContent;
           try {
-            markdownContent = turndownServiceInstance.turndown(msg.contentHtml);
+            const targetHtml =
+              chatData.author === GEMINI && msg.contentHtml
+                ? ChatExporter.prepareGeminiContentClone(msg)
+                : msg.contentHtml;
+            markdownContent = turndownServiceInstance.turndown(targetHtml);
           } catch (e) {
             console.error(
               `Error converting AI message ${msg.id} to Markdown:`,
@@ -1185,6 +1746,7 @@
         messages: chatData.messages.map((msg) => ({
           id: msg.id.split("-").slice(0, 2).join("-"), // Keep the ID for reference in JSON
           author: msg.author,
+          ...(msg.sentAt ? { timestamp: msg.sentAt.toISOString() } : {}),
           content: processMessageContent(msg),
         })),
       };
@@ -1206,8 +1768,8 @@
      * This function setups the rules for turndownServiceInstance
      * @param {TurndownService} turndownServiceInstance - Configured TurndownService.
      */
-    setupTurndownRules(turndownServiceInstance) {
-      if (CURRENT_PLATFORM === CHATGPT) {
+    setupTurndownRules(turndownServiceInstance, platformOverride = CURRENT_PLATFORM) {
+      if (platformOverride === CHATGPT) {
         turndownServiceInstance.addRule("chatgptRemoveReactions", {
           filter: (node) =>
             node.nodeName === "DIV" &&
@@ -1226,7 +1788,7 @@
         });
       }
 
-      if (CURRENT_PLATFORM === COPILOT) {
+      if (platformOverride === COPILOT) {
         turndownServiceInstance.addRule("copilotRemoveReactions", {
           filter: (node) =>
             node.matches('[data-testid="message-item-reactions"]'),
@@ -1302,54 +1864,79 @@
         },
       });
 
-      // Custom rule for list items to ensure proper nesting and markers
+      // Custom rule for list items to ensure proper nesting and markers across UL and OL
       turndownServiceInstance.addRule("customLi", {
         filter: "li",
         replacement: function (content, node) {
-          let processedContent = content.trim();
-
-          // Heuristic: If content contains multiple lines and the second line
-          // looks like a list item, ensure a double newline for nested lists.
-          if (processedContent.length > 0) {
-            const lines = processedContent.split("\n");
-            if (lines.length > 1 && /^\s*[-*+]|^[0-9]+\./.test(lines[1])) {
-              processedContent = lines.join("\n\n").trim();
+          let liAncestorCount = 0;
+          let parent = node.parentNode;
+          while (parent) {
+            if (parent.nodeName === "LI") {
+              liAncestorCount++;
             }
+            parent = parent.parentNode;
           }
+          const indent = "    ".repeat(liAncestorCount);
 
-          let listItemMarkdown;
-          if (node.parentNode.nodeName === "UL") {
-            let indent = "";
-            let liAncestorCount = 0;
-            let parent = node.parentNode;
-
-            // Calculate indentation for nested unordered lists
-            while (parent) {
-              if (parent.nodeName === "LI") {
-                liAncestorCount++;
-              }
-              parent = parent.parentNode;
-            }
-            for (let i = 0; i < liAncestorCount; i++) {
-              indent += "    "; // 4 spaces per nesting level
-            }
-            listItemMarkdown = `${indent}${turndownServiceInstance.options.bulletListMarker} ${processedContent}`;
-          } else if (node.parentNode.nodeName === "OL") {
-            // Get the correct index for ordered list items
+          let marker = `${turndownServiceInstance.options.bulletListMarker} `;
+          if (node.parentNode && node.parentNode.nodeName === "OL") {
+            const startAttr = parseInt(
+              node.parentNode.getAttribute("start") || "1",
+              10
+            );
+            const start = isNaN(startAttr) ? 1 : startAttr;
             const siblings = Array.from(node.parentNode.children).filter(
               (child) => child.nodeName === "LI"
             );
             const index = siblings.indexOf(node);
-            listItemMarkdown = `${index + 1}. ${processedContent}`;
-          } else {
-            listItemMarkdown = processedContent; // Fallback
+            marker = `${start + (index >= 0 ? index : 0)}. `;
+          } else if (!node.parentNode || node.parentNode.nodeName !== "UL") {
+            return content.trim() ? content.trim() + "\n" : "";
           }
-          // Always add a newline after each list item for separation
-          return listItemMarkdown + "\n";
+
+          const rawLines = content.replace(/^\n+|\s+$/g, "").split("\n");
+          if (rawLines.length === 0 || (rawLines.length === 1 && !rawLines[0].trim())) {
+            return "";
+          }
+
+          const firstLine = rawLines[0].trim();
+          const nestedListLines = rawLines
+            .slice(1)
+            .filter((line) => /^\s{4,}(?:[-*+]|\d+\.)\s/.test(line));
+          const nestedListIndent = nestedListLines.length
+            ? Math.min(...nestedListLines.map((line) => line.match(/^\s*/)[0].length))
+            : 0;
+          const formattedRest = [];
+          for (let i = 1; i < rawLines.length; i++) {
+            const line = rawLines[i];
+            if (!line.trim()) {
+              // Keep blank line only before non-list continuation blocks (e.g. fenced code)
+              const nextNonEmpty = rawLines.slice(i + 1).find((l) => l.trim());
+              if (nextNonEmpty && !/^\s*(?:[-*+]|\d+\.)\s/.test(nextNonEmpty)) {
+                formattedRest.push("");
+              }
+              continue;
+            }
+            if (/^\s{4,}(?:[-*+]|\d+\.)\s/.test(line)) {
+              const leadingSpaces = line.match(/^\s*/)[0].length;
+              formattedRest.push(
+                `${indent}    ${" ".repeat(leadingSpaces - nestedListIndent)}${line.trimStart()}`
+              );
+            } else {
+              // Continuation line belonging to this LI
+              formattedRest.push(`${indent}    ${line.trimStart()}`);
+            }
+          }
+
+          const body =
+            formattedRest.length > 0
+              ? `${firstLine}\n${formattedRest.join("\n")}`
+              : firstLine;
+          return `${indent}${marker}${body}\n`;
         }.bind(turndownServiceInstance),
       });
 
-      if (CURRENT_PLATFORM === CLAUDE) {
+      if (platformOverride === CLAUDE) {
         // This single rule handles the entire Claude code block structure.
         turndownServiceInstance.addRule("claudeCodeBlock", {
           filter: function (node, options) {
@@ -1384,7 +1971,7 @@
         });
       }
 
-      if (CURRENT_PLATFORM === GROK) {
+      if (platformOverride === GROK) {
         // Fix for single-line preview (Preserve pre-wrap newlines)
         turndownServiceInstance.addRule("grokPreserveNewlines", {
           filter: (node) => {
@@ -1449,10 +2036,7 @@
           if (node.parentNode.nodeName === "PRE") return content;
 
           // Prevent wrapping in single backticks if the code is inside a Grok code block
-          if (
-            typeof CURRENT_PLATFORM !== "undefined" &&
-            CURRENT_PLATFORM === GROK
-          ) {
+          if (platformOverride === GROK) {
             if (node.closest && node.closest('[data-testid="code-block"]')) {
               return content;
             }
@@ -1470,10 +2054,7 @@
           let codeText = "";
 
           // 1. GEMINI STRICT ISOLATION
-          if (
-            typeof CURRENT_PLATFORM !== "undefined" &&
-            CURRENT_PLATFORM === GEMINI
-          ) {
+          if (platformOverride === GEMINI) {
             const geminiCodeBlockParent = node.closest(".code-block");
             if (geminiCodeBlockParent) {
               const geminiLanguageSpan = geminiCodeBlockParent.querySelector(
@@ -1486,10 +2067,7 @@
           }
 
           // 2. CHATGPT STRICT ISOLATION (Optimized for CodeMirror 6)
-          if (
-            typeof CURRENT_PLATFORM !== "undefined" &&
-            CURRENT_PLATFORM === CHATGPT
-          ) {
+          if (platformOverride === CHATGPT) {
             const chatgptLanguageDiv = node.querySelector(
               ".text-token-text-primary, .flex.items-center.text-token-text-secondary, .text-xs.font-sans"
             );
@@ -1637,7 +2215,7 @@
             }
           }
 
-          return markdownTable.trim();
+          return `\n\n${markdownTable.trim()}\n\n`;
         },
       });
 
@@ -1665,7 +2243,7 @@
       });
 
       // ChatGPT-specific rules for handling unique elements/classes
-      if (CURRENT_PLATFORM === CHATGPT) {
+      if (platformOverride === CHATGPT) {
         turndownServiceInstance.addRule("popup-div", {
           filter: (node) =>
             node.nodeName === "DIV" &&
@@ -1695,7 +2273,7 @@
       }
 
       // Gemini specific rule to remove language labels from being processed as content
-      if (CURRENT_PLATFORM === GEMINI) {
+      if (platformOverride === GEMINI) {
         turndownServiceInstance.addRule("geminiCodeLanguageLabel", {
           filter: (node) =>
             node.nodeName === "SPAN" &&
@@ -2067,6 +2645,10 @@
      * This function should be called whenever the chat data changes.
      */
     generateOutlineContent() {
+      if (CURRENT_PLATFORM === GEMINI) {
+        ChatExporter.expandGeminiSourcesInBackground(document);
+      }
+
       const outlineContainer = document.querySelector(
         `#${OUTLINE_CONTAINER_ID}`
       );
@@ -2077,9 +2659,12 @@
       switch (CURRENT_PLATFORM) {
         case CHATGPT:
           freshChatData = ChatExporter.extractChatGPTChatData(document);
+          // Once per chat, scroll through the virtualized thread to load all turns
+          if (freshChatData) UIManager.scheduleVirtualScan();
           break;
         case CLAUDE:
           freshChatData = ChatExporter.extractClaudeChatData(document);
+          if (freshChatData) UIManager.scheduleVirtualScan();
           break;
         case COPILOT:
           freshChatData = ChatExporter.extractCopilotChatData(document);
@@ -2096,7 +2681,7 @@
       }
 
       // Check if chat data has changed significantly to warrant a re-render
-      // Compare message count and content of the last few messages as a heuristic
+      // Compare message count and content to avoid missing loaded Gemini turns.
       // This is to avoid regenerating the outline on every minor DOM change.
       const hasDataChanged =
         !ChatExporter._currentChatData || // No previous data
@@ -2104,6 +2689,13 @@
         freshChatData._raw_title !== ChatExporter._currentChatData._raw_title ||
         freshChatData.messages.length !==
           ChatExporter._currentChatData.messages.length ||
+        (CURRENT_PLATFORM === GEMINI &&
+          freshChatData.messages.some(
+            (message, index) =>
+              message.author === "user" &&
+              message.contentText !==
+                ChatExporter._currentChatData.messages[index].contentText
+          )) ||
         (freshChatData.messages.length > 0 &&
           ChatExporter._currentChatData.messages.length > 0 &&
           freshChatData.messages[freshChatData.messages.length - 1]
@@ -2117,6 +2709,27 @@
         outlineContainer.style.display =
           freshChatData && freshChatData.messages.length > 0 ? "flex" : "none";
         return; // No need to regenerate content
+      }
+
+      const previousSelections = new Map();
+      let previousSearch = "";
+      if (CURRENT_PLATFORM === GEMINI && ChatExporter._currentChatData) {
+        const checkedById = new Map(
+          Array.from(
+            outlineContainer.querySelectorAll(".outline-item-checkbox"),
+            (checkbox) => [checkbox.dataset.messageId, checkbox.checked]
+          )
+        );
+        ChatExporter._currentChatData.messages.forEach((message) => {
+          if (message.author === "user" && checkedById.has(message.id)) {
+            previousSelections.set(
+              message.contentHtml,
+              checkedById.get(message.id)
+            );
+          }
+        });
+        previousSearch =
+          outlineContainer.querySelector("#outline-search-input")?.value || "";
       }
 
       // Update stored chat data
@@ -2266,7 +2879,9 @@
 
           const checkbox = document.createElement("input");
           checkbox.type = "checkbox";
-          checkbox.checked = true; // Default to checked
+          checkbox.checked = previousSelections.has(msg.contentHtml)
+            ? previousSelections.get(msg.contentHtml)
+            : true;
           checkbox.className = "outline-item-checkbox"; // Add class for easy selection
           checkbox.dataset.messageId = msg.id; // Store message ID on checkbox
           Utils.applyStyles(checkbox, OUTLINE_CHECKBOX_PROPS);
@@ -2470,6 +3085,11 @@
       };
       // --- End Search Bar Logic ---
 
+      if (CURRENT_PLATFORM === GEMINI && previousSelections.size > 0) {
+        searchInput.value = previousSearch;
+        searchInput.dispatchEvent(new Event("input"));
+      }
+
       // Ensure visibility based on collapse state
       if (UIManager._outlineIsCollapsed) {
         titleDiv.style.display = "none";
@@ -2558,6 +3178,107 @@
      * Attempts to auto-scroll the Gemini chat to the top to load all messages.
      * This function uses an iterative approach to handle dynamic loading.
      */
+    _virtualScanUrl: null, // Chat URL already scanned (or being scanned)
+
+    /**
+     * Per-site hooks for virtualized threads: how to find a turn element (to
+     * locate the scroll container) and how to record the rendered turns.
+     */
+    getVirtualThreadConfig() {
+      switch (CURRENT_PLATFORM) {
+        case CHATGPT:
+          return {
+            firstTurn: () => document.querySelector("[data-virtualized-turn]"),
+            collect: () => ChatExporter.collectChatGPTTurns(document),
+          };
+        case CLAUDE:
+          return {
+            firstTurn: () => document.querySelector(CLAUDE_TURN_SELECTOR),
+            collect: () => ChatExporter.collectClaudeTurns(document),
+          };
+        default:
+          return null;
+      }
+    },
+
+    /** Schedules a one-time scan of the current chat once the page settles. */
+    scheduleVirtualScan() {
+      if (UIManager._virtualScanUrl === Utils.getCleanUrl()) return;
+      clearTimeout(UIManager._virtualScanTimer);
+      UIManager._virtualScanTimer = setTimeout(
+        () => UIManager.scanVirtualTurns(),
+        1500
+      );
+    },
+
+    /**
+     * ChatGPT and Claude only keep turns near the viewport in the DOM. Scroll
+     * through the thread once per chat so every turn is seen and cached, then
+     * put the scroll position back. Respects the auto-scroll setting.
+     */
+    scanVirtualTurns: async function () {
+      const config = UIManager.getVirtualThreadConfig();
+      if (!config) return;
+      if (UIManager.autoScrollEnabled === false) return;
+
+      const url = Utils.getCleanUrl();
+      if (UIManager._virtualScanUrl === url) return;
+
+      const firstTurn = config.firstTurn();
+      if (!firstTurn) return; // Not the virtualized layout, or not loaded yet
+
+      let scroller = firstTurn.parentElement;
+      while (
+        scroller &&
+        !(
+          scroller.scrollHeight > scroller.clientHeight + 50 &&
+          /auto|scroll/.test(getComputedStyle(scroller).overflowY)
+        )
+      ) {
+        scroller = scroller.parentElement;
+      }
+      if (!scroller) return; // Everything fits on screen
+
+      UIManager._virtualScanUrl = url;
+      const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const startTop = scroller.scrollTop;
+      const wasAtBottom =
+        startTop + scroller.clientHeight >= scroller.scrollHeight - 5;
+
+      scroller.scrollTop = 0;
+      await delay(600);
+      // Rebuild the order from this top-to-bottom pass (clones are kept)
+      ChatExporter._turnCache.order = [];
+      config.collect();
+
+      // Step down until the bottom is reached and the height stops changing
+      // (sites replace estimated heights with measured ones as they render).
+      let steps = 0;
+      let stableAtEnd = 0;
+      let lastHeight = -1;
+      while (steps++ < 2000 && Utils.getCleanUrl() === url) {
+        scroller.scrollTop += scroller.clientHeight * 0.5;
+        await delay(120);
+        config.collect();
+        const atEnd =
+          scroller.scrollTop + scroller.clientHeight >=
+          scroller.scrollHeight - 2;
+        if (atEnd) {
+          if (scroller.scrollHeight === lastHeight) {
+            if (++stableAtEnd > 3) break;
+          } else {
+            stableAtEnd = 0;
+          }
+          lastHeight = scroller.scrollHeight;
+        }
+      }
+
+      if (Utils.getCleanUrl() === url) {
+        scroller.scrollTop = wasAtBottom ? scroller.scrollHeight : startTop;
+      }
+      UIManager.addOutlineControls();
+    },
+
     autoScrollToTop: async function () {
       if (UIManager.autoScrollEnabled === false) return; // Exit early if disabled
 
@@ -2736,6 +3457,7 @@
       }
 
       // console.log("autoScrollToTop: Auto-scroll process complete. Final message count:", previousMessageCount);
+      ChatExporter.expandGeminiSourcesInBackground(document);
       UIManager.addOutlineControls();
     },
 
@@ -2968,6 +3690,14 @@
     },
   };
 
-  // --- Script Initialization ---
-  UIManager.init();
+  if (typeof globalThis !== "undefined" && globalThis.__AI_CHAT_EXPORTER_TEST__) {
+    globalThis.__AI_CHAT_EXPORTER_EXPORTS__ = {
+      TurndownService,
+      ChatExporter,
+      Utils,
+    };
+  } else {
+    // --- Script Initialization ---
+    UIManager.init();
+  }
 })();
