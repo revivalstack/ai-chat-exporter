@@ -1,3 +1,14 @@
+> ### ⚠️ Maintenance Status: Seeking Successor Fork(s)
+>
+> I am stepping back from active maintenance of **ai-chat-exporter** and will no longer be shipping regular fixes or new features here (though I may occasionally pull in select fixes from downstream forks).
+>
+> * **Maintaining a fork?** If you have an active fork (or plan to carry the project forward) and want to be listed here as a recommended successor, please reply on **[Issue #27](https://github.com/revivalstack/ai-chat-exporter/issues/27)**. I will review submissions and feature the most reliable forks here starting **February 2027**.
+> * **Users:** Version `v3.1.0` remains available as-is, though exports for most chat platforms are currently broken due to recent platform updates.
+
+---
+
+
+
 # ChatGPT-Claude-Copilot-Gemini-Grok AI Chat Exporter by RevivalStack (v3.1.0)
 
 [![Support via Wise](https://img.shields.io/badge/Support-Wise-brightgreen?style=for-the-badge&logo=wise&logoColor=green)](https://wise.com/pay/me/michaelm400)
